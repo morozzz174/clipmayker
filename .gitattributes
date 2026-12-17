@@ -1,0 +1,12 @@
+# переводы строк: батники обязаны быть CRLF, остальное — LF
+*.bat text eol=crlf
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# бинарники в репозиторий не попадают (см. .gitignore), но на всякий случай:
+*.exe binary
+*.mp4 binary
+*.mp3 binary

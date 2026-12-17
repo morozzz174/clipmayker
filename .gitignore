@@ -1,0 +1,26 @@
+# зависимости и сборка
+venv/
+build/
+dist/
+*.spec
+
+# бинарники ffmpeg (ставятся отдельно: winget install Gyan.FFmpeg)
+ffmpeg.exe
+ffprobe.exe
+
+# кэш Python
+__pycache__/
+*.pyc
+*.pyo
+
+# модели распознавания речи и расшифровки (качаются в %LOCALAPPDATA%\ClipMaker)
+data/
+*.part
+
+# временные файлы тестов и рендера
+_*.mp4
+_*.mp3
+_*.srt
+*.srt
+voice.mp3
+files.zip

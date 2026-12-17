@@ -1,0 +1,583 @@
+"""Нарезка роликов 9:16 с субтитрами и озвучкой. Запуск: python app.py
+
+Источник (пользователь вводит сам):
+  - ссылка на видео (YouTube и др.)  -> скачать, распознать речь, нарезать на ролики с субтитрами
+  - видеофайл                        -> то же самое
+  - текст или .txt файл              -> озвучка (edge-tts) + субтитры на фоне
+"""
+import asyncio
+import glob
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import tkinter as tk
+from tkinter import filedialog, ttk
+from tkinter.scrolledtext import ScrolledText
+
+for _name in ("stdout", "stderr"):  # в .exe без консоли потоков вывода нет
+    if getattr(sys, _name) is None:
+        setattr(sys, _name, open(os.devnull, "w", encoding="utf-8"))
+
+APP_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+VOICES = {
+    "Светлана (жен., RU)": "ru-RU-SvetlanaNeural",
+    "Дмитрий (муж., RU)": "ru-RU-DmitryNeural",
+    "Jenny (EN)": "en-US-JennyNeural",
+    "Guy (EN)": "en-US-GuyNeural",
+}
+STYLE = "FontName=Arial,FontSize=11,Bold=1,Outline=2,Alignment=2,MarginV=55"
+
+# --- куда складывать модели и кэш расшифровок ---
+# одна папка и для .exe, и для запуска из исходников: %LOCALAPPDATA%\ClipMaker
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ClipMaker")
+MODEL_ROOT = os.path.join(DATA_DIR, "models")
+TR_CACHE = os.path.join(DATA_DIR, "transcripts")
+# старое место (модели, скачанные до этого изменения) — переиспользуем, чтобы не качать заново
+MODEL_CANDIDATES = [MODEL_ROOT, os.path.join(APP_DIR, "data", "models")]
+
+MODEL_REPOS = {
+    "tiny": "Systran/faster-whisper-tiny",
+    "base": "Systran/faster-whisper-base",
+    "small": "Systran/faster-whisper-small",
+    "medium": "Systran/faster-whisper-medium",
+}
+# основное зеркало и запасное; качаем обычным HTTP (резюме по Range), без xet/CAS —
+# тот как раз и обрывается на нестабильной сети
+HF_ENDPOINTS = [e for e in (os.environ.get("HF_ENDPOINT", "").rstrip("/"),
+                            "https://huggingface.co", "https://hf-mirror.com") if e]
+
+
+def hms(t):
+    t = max(int(t), 0)
+    return f"{t // 60:02}:{t % 60:02}"
+
+
+def tool(name):
+    p = os.path.join(APP_DIR, name + ".exe")
+    return p if os.path.exists(p) else shutil.which(name)
+
+
+FFMPEG, FFPROBE = tool("ffmpeg"), tool("ffprobe")
+
+
+def run(cmd, cwd=None):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=NOWIN)
+    if p.returncode:
+        raise RuntimeError(p.stderr[-1500:])
+    return p.stdout
+
+
+def ts(t):
+    ms = int(round(max(t, 0) * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+
+def write_srt(path, items):
+    with open(path, "w", encoding="utf-8") as f:
+        for i, (a, b, text) in enumerate(items, 1):
+            f.write(f"{i}\n{ts(a)} --> {ts(b)}\n{text}\n\n")
+
+
+def detect(src):
+    s = src.strip().strip('"')
+    if re.fullmatch(r"https?://\S+", s):
+        return "url", s
+    if os.path.isfile(s):
+        ext = os.path.splitext(s)[1].lower()
+        if ext in VIDEO_EXT:
+            return "video", s
+        if ext == ".txt":
+            with open(s, encoding="utf-8-sig", errors="replace") as f:
+                return "text", f.read()
+    return "text", src
+
+
+def split_text(text, max_words):
+    sents = re.split(r"(?<=[.!?…])\s+", text.strip())
+    parts, cur = [], []
+    for s in sents:
+        if cur and sum(len(x.split()) for x in cur) + len(s.split()) > max_words:
+            parts.append(" ".join(cur))
+            cur = []
+        cur.append(s)
+    if cur:
+        parts.append(" ".join(cur))
+    return parts
+
+
+def plan_clips(segs, lo, hi):
+    """Группируем фразы в ролики длиной lo..hi секунд, стараясь резать по концу предложения."""
+    clips, cur = [], []
+    for s in segs:
+        if cur and s[1] - cur[0][0] > hi:
+            clips.append(cur)
+            cur = []
+        cur.append(s)
+        if cur[-1][1] - cur[0][0] >= lo and s[2].rstrip().endswith((".", "!", "?", "…")):
+            clips.append(cur)
+            cur = []
+    if cur and cur[-1][1] - cur[0][0] >= lo / 2:
+        clips.append(cur)
+    if not clips and segs and segs[-1][1] - segs[0][0] >= 3:
+        clips.append(segs)                    # видео короче минимума — берём всё целиком
+    return clips
+
+
+AI_SYSTEM = ("Ты редактор коротких вертикальных видео (Shorts/Reels/TikTok). Из расшифровки выбираешь самые сильные "
+             "самостоятельные фрагменты: законченная мысль, цепляющее начало, польза, эмоция или неожиданный поворот. "
+             "Отвечаешь только JSON.")
+
+
+def ollama_chat(url, model, system, user, timeout=900):
+    body = json.dumps({"model": model, "stream": False, "format": "json", "think": False,
+                       "options": {"num_ctx": 8192, "temperature": 0.3},
+                       "messages": [{"role": "system", "content": system},
+                                    {"role": "user", "content": user}]}).encode("utf-8")
+    req = urllib.request.Request(url.rstrip("/") + "/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost без системного прокси
+    with opener.open(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))["message"]["content"]
+
+
+def parse_clips(raw):
+    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
+    m = re.search(r"\{.*\}", raw, flags=re.S)
+    return json.loads(m.group(0)).get("clips", []) if m else []
+
+
+def windows(segs, max_chars=6500):
+    """Делим расшифровку на части, чтобы они влезали в контекст модели."""
+    out, cur, n = [], [], 0
+    for i, s in enumerate(segs):
+        line = f"{i}: {s[0]:.0f}-{s[1]:.0f}с: {s[2]}"
+        if cur and n + len(line) > max_chars:
+            out.append(cur)
+            cur, n = [], 0
+        cur.append((i, line))
+        n += len(line)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def fit(segs, a, b, lo, hi):
+    """Подгоняем выбранный моделью фрагмент под длину lo..hi секунд."""
+    if a > b:
+        return None
+    while b > a and segs[b][1] - segs[a][0] > hi:
+        b -= 1
+    while b + 1 < len(segs) and segs[b][1] - segs[a][0] < lo:
+        b += 1
+    d = segs[b][1] - segs[a][0]
+    return (a, b) if lo * 0.6 <= d <= hi * 1.3 else None
+
+
+def ai_pick(segs, lo, hi, count, model, url, log):
+    cands = []
+    for wi, win in enumerate(windows(segs), 1):
+        first, last = win[0][0], win[-1][0]
+        log(f"ИИ анализирует часть {wi}…")
+        text = "\n".join(line for _, line in win)
+        user = (f"Расшифровка (формат: номер: время в секундах: текст):\n{text}\n\n"
+                f"Выбери до {count} лучших фрагментов. Фрагмент: подряд идущие реплики от номера start до номера end "
+                f"включительно, длительность {lo}-{hi} секунд. Фрагменты не должны пересекаться. "
+                'Ответь JSON вида {"clips":[{"start":номер,"end":номер,"score":от 1 до 10,"title":"короткий заголовок"}]}')
+        try:
+            items = parse_clips(ollama_chat(url, model, AI_SYSTEM, user))
+        except Exception as e:
+            log(f"  часть {wi} пропущена: {e}")
+            continue
+        for it in items:
+            try:
+                a, b = max(int(it["start"]), first), min(int(it["end"]), last)
+                score = int(it.get("score", 5))
+            except (KeyError, TypeError, ValueError):
+                continue
+            ab = fit(segs, a, b, lo, hi)
+            if ab:
+                cands.append((score, ab[0], ab[1], str(it.get("title", ""))))
+    cands.sort(key=lambda c: -c[0])
+    chosen = []
+    for sc, a, b, t in cands:
+        if all(b < ca or a > cb for _, ca, cb, _ in chosen):
+            chosen.append((sc, a, b, t))
+        if len(chosen) >= count:
+            break
+    chosen.sort(key=lambda c: c[1])
+    return [(segs[a:b + 1], t) for _, a, b, t in chosen]
+
+
+def _duration(path):
+    """Длительность видео в секундах (нужна для прогресса распознавания)."""
+    if not FFPROBE:
+        return 0.0
+    try:
+        return float(run([FFPROBE, "-v", "error", "-show_entries", "format=duration",
+                          "-of", "csv=p=0", path]).strip())
+    except Exception:
+        return 0.0
+
+
+def hf_files(repo, endpoint):
+    from huggingface_hub import HfApi
+    info = HfApi(endpoint=endpoint).model_info(repo, files_metadata=True)
+    return [(s.rfilename, int(s.size or 0)) for s in info.siblings]
+
+
+def _fetch(url, dest, size, log, label, tries=15):
+    """Скачивание одного файла с резюме (Range), повторами и прогрессом в лог."""
+    part = dest + ".part"
+    if os.path.exists(part) and os.path.getsize(part):
+        log(f"  {label}: продолжаю с места обрыва ({os.path.getsize(part) // 1048576} МБ)")
+    for attempt in range(1, tries + 1):
+        pos = os.path.getsize(part) if os.path.exists(part) else 0
+        if size and pos >= size:
+            break
+        headers = {"User-Agent": "ClipMaker/1.0"}
+        if pos:
+            headers["Range"] = f"bytes={pos}-"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if pos and getattr(r, "status", 200) == 200:   # сервер проигнорировал Range — начинаем заново
+                    pos = 0
+                last = time.time()
+                with open(part, "ab" if pos else "wb") as f:
+                    while True:
+                        chunk = r.read(262144)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        pos += len(chunk)
+                        now = time.time()
+                        if now - last >= 2:
+                            last = now
+                            if size:
+                                log(f"  {label}: {pos * 100 // size}% ({pos // 1048576} из {size // 1048576} МБ)")
+            got = os.path.getsize(part)
+            if size and got != size:
+                raise IOError(f"обрыв связи, получено {got} из {size} байт")
+            os.replace(part, dest)
+            return
+        except Exception as e:
+            log(f"  {label}: попытка {attempt}/{tries} — {e}")
+            if attempt < tries:
+                time.sleep(min(3 * attempt, 30))
+    raise RuntimeError(f"не удалось скачать {label} ({url})")
+
+
+def _model_complete(d):
+    """Модель в папке d на месте целиком? (без манифеста достаточно model.bin + config.json)"""
+    mb = os.path.join(d, "model.bin")
+    if not (os.path.exists(mb) and os.path.getsize(mb) > 1024 * 1024
+            and os.path.exists(os.path.join(d, "config.json"))):
+        return False
+    mf = os.path.join(d, "files.json")
+    if os.path.exists(mf):
+        try:
+            with open(mf, encoding="utf-8") as f:
+                files = json.load(f)
+            return all(os.path.exists(os.path.join(d, fn)) and
+                       (not sz or os.path.getsize(os.path.join(d, fn)) == sz)
+                       for fn, sz in files.items())
+        except Exception:
+            return True
+    return True
+
+
+def ensure_model(name, log=print):
+    """Гарантированно кладёт модель распознавания речи в MODEL_ROOT/<имя> и возвращает путь к ней.
+
+    Работает без hf_xet (транспорт CAS отключён), умеет продолжать обрыв и переходить на зеркало.
+    """
+    for cand in MODEL_CANDIDATES:
+        if _model_complete(os.path.join(cand, name)):
+            return os.path.join(cand, name)           # всё на месте — в сеть не ходим
+
+    repo = MODEL_REPOS.get(name, f"Systran/faster-whisper-{name}")
+    dest = os.path.join(MODEL_ROOT, name)
+    os.makedirs(dest, exist_ok=True)
+    manifest = os.path.join(dest, "files.json")
+
+    remote = None
+    for ep in HF_ENDPOINTS:
+        try:
+            remote = hf_files(repo, ep)
+            break
+        except Exception as e:
+            log(f"Hugging Face ({ep}) недоступен: {e}")
+    if remote is None:
+        for cand in MODEL_CANDIDATES:                 # сеть мертва, но модель уже где-то есть
+            if _model_complete(os.path.join(cand, name)):
+                log("Нет связи с Hugging Face, использую уже скачанную модель.")
+                return os.path.join(cand, name)
+        raise RuntimeError("Hugging Face недоступен. Проверьте интернет/VPN и нажмите «Найти моменты» ещё раз.")
+
+    todo = [(fn, sz) for fn, sz in remote if not fn.startswith(".") and fn.lower() != "readme.md"]
+    for fn, sz in todo:
+        path = os.path.join(dest, fn)
+        if os.path.exists(path) and (not sz or os.path.getsize(path) == sz):
+            continue
+        if sz >= 1024 * 1024:
+            log(f"Скачиваю {fn} ({sz / 1048576:.0f} МБ)…")
+        last_err = None
+        for ep in HF_ENDPOINTS:
+            try:
+                _fetch(f"{ep}/{repo}/resolve/main/{fn}", path, sz, log, fn)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                log(f"  {fn}: не вышло через {ep} — {e}")
+        if last_err is not None:
+            raise RuntimeError(f"Не удалось скачать модель ({fn}). Ошибка: {last_err}")
+    try:
+        with open(manifest, "w", encoding="utf-8") as f:
+            json.dump(dict(todo), f)
+    except Exception:
+        pass
+    return dest
+
+
+def transcribe(path, model_name, log=print):
+    from faster_whisper import WhisperModel
+    d = ensure_model(model_name, log)
+    log(f"Модель «{model_name}» на месте, распознаю речь…")
+    model = WhisperModel(d, device="cpu", compute_type="int8")
+    total = _duration(path)
+    segs, _ = model.transcribe(path, vad_filter=True, condition_on_previous_text=False)
+    out, last = [], time.time()
+    for s in segs:
+        if s.text.strip():
+            out.append((s.start, s.end, s.text.strip()))
+        now = time.time()
+        if total and now - last >= 2:
+            last = now
+            log(f"  распознано: {int(s.end * 100 / total)}% ({hms(s.end)} из {hms(total)})")
+    return out
+
+
+def transcribe_cached(path, model_name, log=print):
+    """Расшифровка с кэшем: один и тот же файл не распознаём дважды."""
+    cf = None
+    try:
+        st = os.stat(path)
+        key = hashlib.sha1(f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}|{model_name}"
+                           .encode("utf-8")).hexdigest()[:20]
+        cf = os.path.join(TR_CACHE, key + ".json")
+        if os.path.exists(cf):
+            with open(cf, encoding="utf-8") as f:
+                segs = [tuple(x) for x in json.load(f)]
+            log(f"Расшифровка уже есть в кэше: {len(segs)} фраз — повторно не распознаю.")
+            return segs
+    except Exception:
+        cf = None
+    segs = transcribe(path, model_name, log)
+    if cf:
+        try:
+            os.makedirs(TR_CACHE, exist_ok=True)
+            with open(cf, "w", encoding="utf-8") as f:
+                json.dump(segs, f, ensure_ascii=False)
+        except Exception:
+            pass
+    return segs
+
+
+def make_clip(src, group, out, wd, idx):
+    t0, t1 = group[0][0], group[-1][1]
+    srt = f"c{idx}.srt"
+    write_srt(os.path.join(wd, srt), [(a - t0, b - t0, t) for a, b, t in group])
+    vf = (f"crop=min(iw\\,ih*9/16):ih,scale=1080:1920,setsar=1,"
+          f"subtitles={srt}:force_style='{STYLE}'")
+    run([FFMPEG, "-y", "-ss", f"{t0:.2f}", "-i", src, "-t", f"{t1 - t0:.2f}", "-vf", vf,
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-b:a", "160k", out], cwd=wd)
+
+
+async def tts(text, voice, mp3, srt_path):
+    import edge_tts
+    sub = edge_tts.SubMaker()
+    with open(mp3, "wb") as f:
+        async for ch in edge_tts.Communicate(text, voice).stream():
+            if ch["type"] == "audio":
+                f.write(ch["data"])
+            elif ch["type"] in ("WordBoundary", "SentenceBoundary"):
+                sub.feed(ch)
+    with open(srt_path, "w", encoding="utf-8") as f:
+        f.write(sub.get_srt())
+
+
+def make_text_video(text, voice, bg, out, wd, idx):
+    mp3, srt = os.path.join(wd, f"v{idx}.mp3"), f"v{idx}.srt"
+    asyncio.run(tts(text, voice, mp3, os.path.join(wd, srt)))
+    dur = float(run([FFPROBE, "-v", "error", "-show_entries", "format=duration",
+                     "-of", "csv=p=0", mp3]).strip())
+    ext = os.path.splitext(bg)[1].lower() if bg else ""
+    if ext in VIDEO_EXT:
+        bg_in = ["-stream_loop", "-1", "-i", bg]
+    elif ext in IMAGE_EXT:
+        bg_in = ["-loop", "1", "-i", bg]
+    else:
+        bg_in = ["-f", "lavfi", "-i", "color=c=0x15202b:s=1080x1920:r=30"]
+    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,"
+          f"subtitles={srt}:force_style='{STYLE}'")
+    run([FFMPEG, "-y", *bg_in, "-i", mp3, "-t", f"{dur + 0.3:.2f}", "-vf", vf,
+         "-map", "0:v", "-map", "1:a", "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
+         "-crf", "21", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", out], cwd=wd)
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Нарезка роликов 9:16: текст и озвучка")
+        self.geometry("780x780")
+        self.q = queue.Queue()
+        pad = {"padx": 8, "pady": 4}
+        ttk.Label(self, text="Источник: вставьте текст или ссылку на видео, либо выберите файл (видео / .txt)").pack(anchor="w", **pad)
+        self.src = ScrolledText(self, height=8, wrap="word")
+        self.src.pack(fill="x", **pad)
+        ttk.Button(self, text="Выбрать файл…", command=self.pick_src).pack(anchor="w", **pad)
+
+        self.out = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Videos", "clips"))
+        self.bg = tk.StringVar()
+        self.voice = tk.StringVar(value=list(VOICES)[0])
+        self.model = tk.StringVar(value="small")
+        self.lo, self.hi = tk.IntVar(value=25), tk.IntVar(value=55)
+        self.ai, self.count = tk.BooleanVar(value=False), tk.IntVar(value=5)
+        self.ai_model, self.ai_url = tk.StringVar(value="qwen3:8b"), tk.StringVar(value="http://localhost:11434")
+
+        g = ttk.Frame(self)
+        g.pack(fill="x", **pad)
+        g.columnconfigure(1, weight=1)
+        ttk.Label(g, text="Папка результата").grid(row=0, column=0, sticky="w")
+        ttk.Entry(g, textvariable=self.out).grid(row=0, column=1, sticky="ew", padx=6, pady=2)
+        ttk.Button(g, text="…", width=3, command=lambda: self.out.set(filedialog.askdirectory() or self.out.get())).grid(row=0, column=2)
+        ttk.Label(g, text="Фон для текста (видео/картинка)").grid(row=1, column=0, sticky="w")
+        ttk.Entry(g, textvariable=self.bg).grid(row=1, column=1, sticky="ew", padx=6, pady=2)
+        ttk.Button(g, text="…", width=3, command=lambda: self.bg.set(filedialog.askopenfilename() or self.bg.get())).grid(row=1, column=2)
+        ttk.Label(g, text="Голос озвучки").grid(row=2, column=0, sticky="w")
+        ttk.Combobox(g, textvariable=self.voice, values=list(VOICES), state="readonly").grid(row=2, column=1, sticky="ew", padx=6, pady=2)
+        ttk.Label(g, text="Модель распознавания речи").grid(row=3, column=0, sticky="w")
+        ttk.Combobox(g, textvariable=self.model, values=["tiny", "base", "small", "medium"], state="readonly").grid(row=3, column=1, sticky="ew", padx=6, pady=2)
+        ttk.Label(g, text="Длина ролика, сек: от / до").grid(row=4, column=0, sticky="w")
+        f = ttk.Frame(g)
+        f.grid(row=4, column=1, sticky="w", padx=6)
+        ttk.Spinbox(f, from_=10, to=120, textvariable=self.lo, width=5).pack(side="left")
+        ttk.Spinbox(f, from_=15, to=180, textvariable=self.hi, width=5).pack(side="left", padx=6)
+
+        f2 = ttk.Frame(g)
+        f2.grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(f2, text="Подбирать лучшие моменты через ИИ (Ollama). Макс. роликов:", variable=self.ai).pack(side="left")
+        ttk.Spinbox(f2, from_=1, to=30, textvariable=self.count, width=4).pack(side="left", padx=6)
+        ttk.Label(g, text="Модель Ollama").grid(row=6, column=0, sticky="w")
+        ttk.Entry(g, textvariable=self.ai_model).grid(row=6, column=1, sticky="ew", padx=6, pady=2)
+        ttk.Label(g, text="Адрес Ollama").grid(row=7, column=0, sticky="w")
+        ttk.Entry(g, textvariable=self.ai_url).grid(row=7, column=1, sticky="ew", padx=6, pady=2)
+
+        self.btn = ttk.Button(self, text="Создать ролики", command=self.start)
+        self.btn.pack(**pad)
+        self.log = ScrolledText(self, height=12, wrap="word")
+        self.log.pack(fill="both", expand=True, **pad)
+        self.poll()
+
+    def pick_src(self):
+        p = filedialog.askopenfilename(filetypes=[("Видео и текст", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.txt"), ("Все файлы", "*.*")])
+        if p:
+            self.src.delete("1.0", "end")
+            self.src.insert("1.0", p)
+
+    def poll(self):
+        while not self.q.empty():
+            m = self.q.get()
+            if m is None:
+                self.btn.config(state="normal")
+            else:
+                self.log.insert("end", m + "\n")
+                self.log.see("end")
+        self.after(200, self.poll)
+
+    def start(self):
+        src = self.src.get("1.0", "end").strip()
+        if not src:
+            self.q.put("Вставьте источник: текст, ссылку или путь к файлу.")
+            return
+        self.btn.config(state="disabled")
+        args = (src, self.out.get(), VOICES[self.voice.get()], self.model.get(),
+                self.lo.get(), self.hi.get(), self.bg.get().strip().strip('"'),
+                self.ai.get(), self.ai_model.get().strip(), self.ai_url.get().strip(), self.count.get())
+        threading.Thread(target=self.work, args=args, daemon=True).start()
+
+    def work(self, src, out_dir, voice, model, lo, hi, bg, ai, ai_model, ai_url, count):
+        log = self.q.put
+        try:
+            if not (FFMPEG and FFPROBE):
+                raise RuntimeError("Не найден ffmpeg. Установите: winget install Gyan.FFmpeg (и перезапустите программу).")
+            os.makedirs(out_dir, exist_ok=True)
+            kind, data = detect(src)
+            base, made = time.strftime("%Y%m%d_%H%M%S"), 0
+            with tempfile.TemporaryDirectory() as wd:
+                if kind == "url":
+                    from yt_dlp import YoutubeDL
+                    log("Скачиваю видео…")
+                    opts = {"format": "bv*[height<=1080]+ba/b[height<=1080]/b", "quiet": True,
+                            "outtmpl": os.path.join(wd, "src.%(ext)s"), "merge_output_format": "mp4"}
+                    with YoutubeDL(opts) as y:
+                        y.download([data])
+                    data, kind = glob.glob(os.path.join(wd, "src.*"))[0], "video"
+                if kind == "video":
+                    log("Распознаю речь (при первом запуске модель скачивается ~480 МБ, это долго)…")
+                    segs = transcribe_cached(data, model, log)
+                    picks = []
+                    if ai:
+                        log("Подбираю лучшие моменты через ИИ…")
+                        try:
+                            picks = ai_pick(segs, lo, hi, count, ai_model, ai_url, log)
+                        except Exception as e:
+                            log(f"ИИ недоступен ({e}). Запустите Ollama и проверьте имя модели.")
+                        if not picks:
+                            log("ИИ ничего не выбрал, делаю обычную нарезку.")
+                    if not picks:
+                        picks = [(g, "") for g in plan_clips(segs, lo, hi)]
+                    log(f"Роликов: {len(picks)}")
+                    for i, (grp, title) in enumerate(picks, 1):
+                        log(f"Ролик {i}/{len(picks)}: {title or 'без названия'}…")
+                        safe = re.sub(r'[\\/:*?"<>|\r\n]+', " ", title).strip()[:40]
+                        name = f"{base}_{i:02}" + (f"_{safe}" if safe else "") + ".mp4"
+                        make_clip(data, grp, os.path.join(out_dir, name), wd, i)
+                        made += 1
+                else:
+                    parts = split_text(data, int(hi * 2.3))
+                    log(f"Частей текста (роликов): {len(parts)}")
+                    for i, part in enumerate(parts, 1):
+                        log(f"Озвучка и сборка {i}/{len(parts)}…")
+                        make_text_video(part, voice, bg if os.path.isfile(bg) else "",
+                                        os.path.join(out_dir, f"{base}_{i:02}.mp4"), wd, i)
+                        made += 1
+            log(f"Готово. Роликов: {made}. Папка: {out_dir}")
+            if hasattr(os, "startfile"):
+                os.startfile(out_dir)
+        except Exception as e:
+            log(f"Ошибка: {str(e)[-600:]}")
+        finally:
+            log(None)
+
+
+if __name__ == "__main__":
+    App().mainloop()
