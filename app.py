@@ -229,9 +229,16 @@ def make_chat(provider, model, url="", key=""):
 
 
 def parse_clips(raw):
-    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
-    m = re.search(r"\{.*\}", raw, flags=re.S)
-    return json.loads(m.group(0)).get("clips", []) if m else []
+    return parse_json(raw).get("clips", [])
+
+
+def parse_json(raw):
+    """Достаёт первый {...} из ответа модели: убирает ```json-обёртки и служебные блоки."""
+    clean = re.sub(r"```[a-zA-Z0-9_-]*", "", raw)          # только маркеры fences
+    tag = "".join(chr(c) for c in (116, 104, 105, 110, 107))   # имя служебного блока
+    clean = re.sub("<" + tag + ">.*?</" + tag + ">", "", clean, flags=re.S | re.I)
+    m = re.search(r"\{.*\}", clean, flags=re.S)
+    return json.loads(m.group(0)) if m else {}
 
 
 def windows(segs, max_chars=6500):
@@ -272,7 +279,10 @@ def ai_pick(segs, lo, hi, count, model, url, log, chat=None):
         user = (f"Расшифровка (формат: номер: время в секундах: текст):\n{text}\n\n"
                 f"Выбери до {count} лучших фрагментов. Фрагмент: подряд идущие реплики от номера start до номера end "
                 f"включительно, длительность {lo}-{hi} секунд. Фрагменты не должны пересекаться. "
-                'Ответь JSON вида {"clips":[{"start":номер,"end":номер,"score":от 1 до 10,"title":"короткий заголовок"}]}')
+                "Для каждого фрагмента придумай цепляющий заголовок (до 60 символов), "
+                "текст поверх видео (3-7 слов) и 5 хештегов. "
+                'Ответь JSON вида {"clips":[{"start":номер,"end":номер,"score":от 1 до 10,'
+                '"title":"заголовок","caption":"текст поверх видео","tags":["хештег","ещё"]}]}')
         try:
             raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
             items = parse_clips(raw)
@@ -287,16 +297,48 @@ def ai_pick(segs, lo, hi, count, model, url, log, chat=None):
                 continue
             ab = fit(segs, a, b, lo, hi)
             if ab:
-                cands.append((score, ab[0], ab[1], str(it.get("title", ""))))
+                tags = it.get("tags") or []
+                if isinstance(tags, str):
+                    tags = tags.split()
+                tg = " ".join("#" + str(t).lstrip("#") for t in tags if str(t).strip())
+                cands.append((score, ab[0], ab[1], str(it.get("title", "")),
+                              str(it.get("caption", "")), tg))
     cands.sort(key=lambda c: -c[0])
     chosen = []
-    for sc, a, b, t in cands:
-        if all(b < ca or a > cb for _, ca, cb, _ in chosen):
-            chosen.append((sc, a, b, t))
+    for sc, a, b, t, cap, tg in cands:
+        if all(b < ca or a > cb for _, ca, cb, *_ in chosen):
+            chosen.append((sc, a, b, t, cap, tg))
         if len(chosen) >= count:
             break
     chosen.sort(key=lambda c: c[1])
-    return [(segs[a:b + 1], t) for _, a, b, t in chosen]
+    return [(segs[a:b + 1], t, cap, tg) for _, a, b, t, cap, tg in chosen]
+
+
+def ai_improve(fragment, model, url, log, chat=None):
+    """ИИ улучшает клип: заголовок, текст поверх видео, хештеги, сценарий озвучки.
+
+    fragment — реплики клипа [(t0, t1, text)]. Возвращает словарь с ключами
+    title / caption / tags / voice (пустая строка, если модель не дала).
+    """
+    text = "\n".join(f"{a:.0f}-{b:.0f}с: {t}" for a, b, t in fragment)
+    user = (f"Фрагмент вертикального видео (реплики с таймкодами):\n{text}\n\n"
+            "Придумай для этого фрагмента:\n"
+            "- title: цепляющий заголовок до 60 символов (выгода, цифра или интрига, без обмана);\n"
+            "- caption: текст поверх видео, 3-7 слов, громкий и понятный;\n"
+            "- tags: ровно 5 хештегов по теме, без символа #;\n"
+            "- voice: сценарий озвучки, 2-3 коротких предложения, разговорным языком, "
+            "первая фраза должна цеплять.\n"
+            'Ответь JSON вида {"title":"...","caption":"...","tags":["...","..."],"voice":"..."}')
+    log("ИИ придумывает заголовок, текст и сценарий…")
+    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    d = parse_json(raw)
+    tags = d.get("tags") or []
+    if isinstance(tags, str):
+        tags = tags.split()
+    return {"title": str(d.get("title") or "").strip()[:100],
+            "caption": str(d.get("caption") or "").strip()[:100],
+            "tags": " ".join("#" + str(t).lstrip("#") for t in tags if str(t).strip()),
+            "voice": str(d.get("voice") or "").strip()}
 
 
 def _duration(path):
@@ -723,9 +765,9 @@ class App(tk.Tk):
                         if not picks:
                             log("ИИ ничего не выбрал, делаю обычную нарезку.")
                     if not picks:
-                        picks = [(g, "") for g in plan_clips(segs, lo, hi)]
+                        picks = [(g, "", "", "") for g in plan_clips(segs, lo, hi)]
                     log(f"Роликов: {len(picks)}")
-                    for i, (grp, title) in enumerate(picks, 1):
+                    for i, (grp, title, _cap, _tags) in enumerate(picks, 1):
                         log(f"Ролик {i}/{len(picks)}: {title or 'без названия'}…")
                         safe = re.sub(r'[\\/:*?"<>|\r\n]+', " ", title).strip()[:40]
                         name = f"{base}_{i:02}" + (f"_{safe}" if safe else "") + ".mp4"

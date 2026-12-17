@@ -32,6 +32,7 @@ class Clip:
     music: str = ""
     mvol: float = 0.3
     mute: bool = False
+    tags: str = ""
 
 
 def fmt(t):
@@ -132,7 +133,7 @@ class Main(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Редактор роликов 9:16")
-        self.resize(1320, 780)
+        self.resize(1400, 860)
         self.wd = tempfile.mkdtemp()
         self.src, self.segs, self.clips = "", [], []
         self.loading = self.busy = False
@@ -143,16 +144,34 @@ class Main(QMainWindow):
 
         self.srcbox = QLineEdit()
         self.srcbox.setPlaceholderText("Ссылка на видео или путь к файлу")
+        self.srcbox.setToolTip("Вставьте ссылку на YouTube и др. либо путь к видеофайлу на компьютере")
         self.srcbox.editingFinished.connect(
             lambda: self.load_player(self.srcbox.text().strip().strip('"')))
+        steps = QLabel("<b>Как сделать ролик:</b>&nbsp; <b>1.</b> откройте видео или вставьте ссылку &nbsp;→&nbsp; "
+                       "<b>2.</b> нажмите «Найти моменты» (ИИ выберет лучшие моменты и напишет заголовки) "
+                       "&nbsp;→&nbsp; <b>3.</b> выберите клип в списке и поправьте границы/тексты &nbsp;→&nbsp; "
+                       "<b>4.</b> «Сохранить ролик…»")
+        steps.setWordWrap(True)
+        steps.setStyleSheet("color:#334455; background:#eef3f8; border:1px solid #ccd9e6; "
+                            "border-radius:6px; padding:6px;")
         b_open = QPushButton("Открыть файл…")
+        b_open.setToolTip("Выбрать видеофайл с компьютера")
         b_open.clicked.connect(self.open_file)
         self.b_find = QPushButton("Найти моменты")
+        self.b_find.setToolTip("Распознать речь и подобрать лучшие моменты.\n"
+                               "С включённым «ИИ-подбор» нейросеть сама выберет сильные фрагменты, "
+                               "напишет заголовки, текст сверху и хештеги.\n"
+                               "Может занять минуту-другую: сначала распознавание речи, потом ИИ.")
         self.b_find.clicked.connect(self.find)
         cfg = core.load_cfg()
         self.ai = QCheckBox("ИИ-подбор:")
+        self.ai.setToolTip("Поручить выбор моментов нейросети: она найдёт самые сильные реплики\n"
+                           "и даст заголовки. Без галочки — обычная нарезка по длине.")
         self.ai_prov = QComboBox()
         self.ai_prov.addItems([core.PROV_OLLAMA, core.PROV_API])
+        self.ai_prov.setToolTip("Где считать:\n"
+                                "· Ollama — локально и бесплатно (нужна установленная Ollama + модель);\n"
+                                "· API — быстро через интернет (нужен бесплатный ключ OpenRouter).")
         self._shown_prov = cfg.get("provider", core.PROV_OLLAMA)
         if self._shown_prov not in (core.PROV_OLLAMA, core.PROV_API):
             self._shown_prov = core.PROV_OLLAMA
@@ -173,8 +192,10 @@ class Main(QMainWindow):
         self.wmodel.setCurrentText("small")
         self.wmodel.setToolTip("Модель распознавания речи (чем больше, тем точнее и медленнее)")
         self.lst = QListWidget()
+        self.lst.setToolTip("Найденные клипы. Выберите клип — его настройки появятся справа")
         self.lst.currentRowChanged.connect(self.select)
         b_add = QPushButton("+ Клип с текущего места")
+        b_add.setToolTip("Создать клип с текущего места плеера (если ИИ ничего не выбрал)")
         b_add.clicked.connect(self.add_clip)
         b_del = QPushButton("Удалить клип")
         b_del.clicked.connect(self.del_clip)
@@ -190,8 +211,11 @@ class Main(QMainWindow):
         self.player.positionChanged.connect(self.on_pos)
         self.player.errorOccurred.connect(lambda *a: self.status.setText("Ошибка плеера: " + self.player.errorString()))
         b_play = QPushButton("▶ / ⏸")
+        b_play.setToolTip("Воспроизведение / пауза. Клип крутится по кругу")
         b_play.clicked.connect(self.toggle)
         b_s, b_e = QPushButton("Начало здесь"), QPushButton("Конец здесь")
+        b_s.setToolTip("Поставить начало клипа на текущей позиции плеера")
+        b_e.setToolTip("Поставить конец клипа на текущей позиции плеера")
         self.sp_s, self.sp_e = QDoubleSpinBox(), QDoubleSpinBox()
         for sp in (self.sp_s, self.sp_e):
             sp.setDecimals(1)
@@ -202,45 +226,67 @@ class Main(QMainWindow):
         b_e.clicked.connect(lambda: self.sp_e.setValue(self.player.position() / 1000))
 
         self.ttl = QLineEdit()
+        self.ttl.setToolTip("Название клипа — видно в списке слева")
         self.caption = QLineEdit()
         self.caption.setPlaceholderText("Текст сверху на видео")
+        self.caption.setToolTip("Короткий громкий текст поверх видео (3-7 слов) — привлекает внимание")
+        self.tags = QLineEdit()
+        self.tags.setPlaceholderText("#хештег1 #хештег2 …")
+        self.tags.setToolTip("Хештеги для описания при публикации — нажмите Ctrl+A, Ctrl+C, чтобы скопировать")
         self.subs = QCheckBox("Субтитры из речи")
+        self.subs.setToolTip("Красивые субтитры по словам речи поверх видео")
         self.voice = QPlainTextEdit()
         self.voice.setPlaceholderText("Текст озвучки (необязательно)")
+        self.voice.setToolTip("Если заполнено — поверх видео озвучивается этот текст (ИИ может придумать\n"
+                              "сценарий кнопкой «ИИ улучшить клип»)")
         self.voice.setFixedHeight(90)
         self.vname = QComboBox()
         self.vname.addItems(list(core.VOICES))
+        self.vname.setToolTip("Голос озвучки")
         self.music = QLineEdit()
         b_music = QPushButton("Музыка…")
+        b_music.setToolTip("Музыкальный фон поверх видео (файл с компьютера)")
         b_music.clicked.connect(self.pick_music)
         self.mvol = QSlider(Qt.Horizontal)
         self.mvol.setRange(0, 100)
         self.mvol.setValue(30)
+        self.mvol.setToolTip("Громкость музыки")
         self.mute = QCheckBox("Выключить оригинальный звук")
+        b_improve = QPushButton("✨ ИИ улучшить клип")
+        b_improve.setToolTip("ИИ для выбранного клипа придумает:\n"
+                             "· цепляющий заголовок\n· текст поверх видео\n· 5 хештегов\n"
+                             "· сценарий озвучки (если поле озвучки пустое)")
+        b_improve.clicked.connect(self.improve)
         b_pv, b_save, b_all = QPushButton("Предпросмотр 9:16"), QPushButton("Сохранить ролик…"), QPushButton("Сохранить все…")
+        b_pv.setToolTip("Посмотреть выбранный клип в формате 9:16 — с текстами и озвучкой")
+        b_save.setToolTip("Сохранить выбранный клип в MP4")
+        b_all.setToolTip("Сохранить все найденные клипы одной кнопкой")
         b_pv.clicked.connect(self.preview)
         b_save.clicked.connect(self.save)
         b_all.clicked.connect(self.save_all)
         self.status = QLabel("Откройте видео или вставьте ссылку и нажмите «Найти моменты».")
         self.status.setWordWrap(True)
-        self.btns = [self.b_find, b_pv, b_save, b_all]
+        self.btns = [self.b_find, b_improve, b_pv, b_save, b_all]
 
-        for sig in (self.ttl.textChanged, self.caption.textChanged, self.voice.textChanged, self.music.textChanged,
+        for sig in (self.ttl.textChanged, self.caption.textChanged, self.tags.textChanged,
+                    self.voice.textChanged, self.music.textChanged,
                     self.mvol.valueChanged, self.subs.toggled, self.mute.toggled):
             sig.connect(self.push)
         self.sp_s.valueChanged.connect(lambda _: self.span(False))
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
 
-        left = box(QVBoxLayout, self.srcbox, box(QHBoxLayout, b_open, self.b_find),
+        left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, self.b_find),
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
                    box(QHBoxLayout, self.api_key),
                    self.lst, box(QHBoxLayout, b_add, b_del))
         mid = box(QVBoxLayout, self.vw, self.slider, box(QHBoxLayout, b_play, b_s, b_e),
                   box(QHBoxLayout, QLabel("Начало"), self.sp_s, QLabel("Конец"), self.sp_e))
-        right = box(QVBoxLayout, QLabel("Название"), self.ttl, QLabel("Текст сверху"), self.caption, self.subs,
+        right = box(QVBoxLayout, QLabel("Название"), self.ttl, QLabel("Текст сверху"), self.caption,
+                    QLabel("Хештеги (для описания)"), self.tags, self.subs,
                     QLabel("Озвучка"), self.voice, self.vname, QLabel("Музыка и громкость"),
-                    box(QHBoxLayout, self.music, b_music), self.mvol, self.mute, b_pv, b_save, b_all, self.status)
+                    box(QHBoxLayout, self.music, b_music), self.mvol, self.mute,
+                    b_improve, b_pv, b_save, b_all, self.status)
         root = QHBoxLayout()
         root.addLayout(left, 2)
         root.addLayout(mid, 5)
@@ -300,6 +346,7 @@ class Main(QMainWindow):
         self.sp_e.setValue(c.end)
         self.ttl.setText(c.title)
         self.caption.setText(c.caption)
+        self.tags.setText(c.tags)
         self.subs.setChecked(c.subs)
         self.voice.setPlainText(c.voice)
         self.music.setText(c.music)
@@ -316,6 +363,7 @@ class Main(QMainWindow):
         c.title, c.caption, c.subs = self.ttl.text(), self.caption.text(), self.subs.isChecked()
         c.voice, c.music = self.voice.toPlainText(), self.music.text().strip().strip('"')
         c.mvol, c.mute = self.mvol.value() / 100, self.mute.isChecked()
+        c.tags = self.tags.text()
         self.lst.item(self.lst.currentRow()).setText(label(self.lst.currentRow(), c))
 
     def span(self, end):
@@ -370,13 +418,31 @@ class Main(QMainWindow):
             self.music.setText(p)
 
     # --- поиск моментов ---
+    @staticmethod
+    def _dl_hook(bus):
+        """Прогресс скачивания с YouTube: проценты, скорость, остаток времени."""
+        def hook(st):
+            if st.get("status") == "downloading":
+                total = st.get("total_bytes") or st.get("total_bytes_estimate") or 0
+                done = st.get("downloaded_bytes") or 0
+                msg = f"Скачиваю видео… {(done * 100 / total):.0f}%" if total else "Скачиваю видео…"
+                if st.get("speed") and total:
+                    msg += f" · {st['speed'] / 1048576:.1f} МБ/с"
+                if st.get("eta"):
+                    msg += f" · осталось ~{st['eta']} с"
+                bus.msg.emit(msg)
+            elif st.get("status") == "finished":
+                bus.msg.emit("Скачивание завершено, объединяю дорожки…")
+        return hook
+
     def analyze(self, s, use_ai, model, chat=None):
         kind, data = core.detect(s)
         if kind == "url":
             from yt_dlp import YoutubeDL
             self.bus.msg.emit("Скачиваю видео…")
             opts = {"format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "quiet": True,
-                    "outtmpl": os.path.join(self.wd, "src.%(ext)s"), "merge_output_format": "mp4"}
+                    "outtmpl": os.path.join(self.wd, "src.%(ext)s"), "merge_output_format": "mp4",
+                    "progress_hooks": [self._dl_hook(self.bus)]}
             with YoutubeDL(opts) as y:
                 y.download([data])
             data = glob.glob(os.path.join(self.wd, "src.*"))[0]
@@ -393,8 +459,8 @@ class Main(QMainWindow):
             except Exception as e:
                 self.bus.msg.emit(f"ИИ недоступен ({e}), режу по длине…")
         if not picks:
-            picks = [(g, "") for g in core.plan_clips(segs, 25, 55)]
-        return data, segs, [Clip(g[0][0], g[-1][1], t) for g, t in picks]
+            picks = [(g, "", "", "") for g in core.plan_clips(segs, 25, 55)]
+        return data, segs, [Clip(g[0][0], g[-1][1], t, cap, tags=tg) for g, t, cap, tg in picks]
 
     def find(self):
         if self.busy:
@@ -412,12 +478,19 @@ class Main(QMainWindow):
         cfg.update(provider=prov, ollama_model=self._ollama_model, api_model=self._api_model,
                    api_key=self.api_key.text().strip())
         core.save_cfg(cfg)                     # ключ остаётся в %LOCALAPPDATA%, в git не попадает
-        chat = core.make_chat(prov, self.model.text().strip(),
-                              cfg.get("ollama_url", "http://localhost:11434"),
-                              self.api_key.text().strip()) if prov == core.PROV_API else None
+        chat = self.ai_chat(cfg)
         self.set_busy(True)
         self.status.setText("Анализ видео, это может занять несколько минут…")
         self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat), self.analyzed)
+
+    def ai_chat(self, cfg=None):
+        """Чат-функция выбранного провайдера (None — Ollama, тогда адрес/модель берёт ai_pick)."""
+        if self.ai_prov.currentText() != core.PROV_API:
+            return None
+        cfg = cfg or core.load_cfg()
+        return core.make_chat(core.PROV_API, self.model.text().strip(),
+                              cfg.get("ollama_url", "http://localhost:11434"),
+                              self.api_key.text().strip())
 
     def analyzed(self, r, e):
         self.set_busy(False)
@@ -443,6 +516,49 @@ class Main(QMainWindow):
                 "Добавляйте клипы вручную кнопкой «+ Клип с текущего места».")
         else:
             self.status.setText(f"Найдено клипов: {len(self.clips)}. Выберите клип в списке и правьте.")
+
+    # --- ИИ улучшает конкретный клип ---
+    def improve(self):
+        c = self.cur()
+        if self.busy:
+            return
+        if not c or not self.segs:
+            self.status.setText("Сначала нажмите «Найти моменты» — ИИ работает на расшифровке речи.")
+            return
+        chat, model = self.ai_chat(), self.model.text().strip()
+        url = core.load_cfg().get("ollama_url", "http://localhost:11434")
+        frag = [s for s in self.segs if s[1] > c.start and s[0] < c.end] or self.segs
+        had_voice = bool(self.voice.toPlainText().strip())
+        self.set_busy(True)
+        self.status.setText("ИИ придумывает заголовок, текст и сценарий…")
+        self.bg(lambda: core.ai_improve(frag, model, url, self.bus.msg.emit, chat),
+                lambda r, e: self.improved(r, e, had_voice))
+
+    def improved(self, r, e, had_voice=False):
+        self.set_busy(False)
+        if e:
+            self.status.setText(f"ИИ недоступен: {str(e)[-300:]}")
+            return
+        c = self.cur()
+        if not c or not r:
+            return
+        self.loading = True
+        if r.get("title"):
+            self.ttl.setText(r["title"])
+        if r.get("caption"):
+            self.caption.setText(r["caption"])
+        if r.get("tags"):
+            self.tags.setText(r["tags"])
+        if r.get("voice") and not had_voice:
+            self.voice.setPlainText(r["voice"])
+        self.loading = False
+        self.push()
+        done = "ИИ обновил заголовок, текст сверху и хештеги"
+        if r.get("voice") and not had_voice:
+            done += ", добавил сценарий озвучки"
+        elif had_voice:
+            done += " (вашу озвучку не трогал)"
+        self.status.setText(done + ".")
 
     # --- предпросмотр и сохранение ---
     def preview(self):
