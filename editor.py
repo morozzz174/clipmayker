@@ -10,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
@@ -112,6 +112,7 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False):
 class Bus(QObject):
     done = Signal(object, object, object)
     msg = Signal(str)
+    stage = Signal(int)        # 0 скачивание, 1 речь, 2 ИИ/нарезка, 3 готово
 
 
 class Preview(QDialog):
@@ -142,6 +143,13 @@ class Main(QMainWindow):
         self.bus = Bus()
         self.bus.done.connect(lambda cb, r, e: cb(r, e))
         self.bus.msg.connect(lambda m: self.status.setText(m))
+        self.bus.stage.connect(self.on_stage)
+        self._stage_i, self._stage_t0, self._stage_dur, self._stage_err = -1, 0.0, {}, False
+        self._need_dl = False
+        self._tick = QTimer(self)                   # обновляет счётчик секунд текущего этапа
+        self._tick.setInterval(1000)
+        self._tick.timeout.connect(lambda: self._render_stage() if self._stage_i >= 0 else None)
+        self._tick.start()
 
         self.srcbox = QLineEdit()
         self.srcbox.setPlaceholderText("Ссылка на видео или путь к файлу")
@@ -167,6 +175,10 @@ class Main(QMainWindow):
                                "напишет заголовки, текст сверху и хештеги.\n"
                                "Может занять минуту-другую: сначала распознавание речи, потом ИИ.")
         self.b_find.clicked.connect(self.find)
+        self.stage = QLabel("")
+        self.stage.setWordWrap(True)
+        self.stage.setStyleSheet("color:#334455; background:#f6f8fa; border:1px solid #dde3ea; "
+                                 "border-radius:6px; padding:5px; font-size:11px;")
         cfg = core.load_cfg()
         self.ai = QCheckBox("ИИ-подбор:")
         self.ai.setChecked(cfg.get("ai_enabled", True))   # запоминаем прошлый выбор
@@ -282,7 +294,7 @@ class Main(QMainWindow):
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
 
         left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, b_dl),
-                   self.b_find,
+                   self.b_find, self.stage,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
                    box(QHBoxLayout, self.api_key),
@@ -301,6 +313,7 @@ class Main(QMainWindow):
         w = QWidget()
         w.setLayout(root)
         self.setCentralWidget(w)
+        self._render_stage()
         if not core.FFMPEG:
             self.status.setText("Не найден ffmpeg: winget install Gyan.FFmpeg (потом перезапустите).")
 
@@ -318,6 +331,49 @@ class Main(QMainWindow):
         self.busy = v
         for b in self.btns:
             b.setEnabled(not v)
+
+    # --- трекер этапов: что уже сделано, что идёт сейчас ---
+    def _stage_names(self):
+        return ["Скачивание видео" if self._need_dl else "Видео открыто",
+                "Распознавание речи",
+                "ИИ-анализ" if self.ai.isChecked() else "Нарезка по длине",
+                "Готово"]
+
+    def on_stage(self, i):
+        """Смена этапа (приходит из фонового потока через сигнал)."""
+        now = time.time()
+        if i == 0:                                # новый разбор — обнуляем прошлый
+            self._stage_dur, self._stage_err = {}, False
+            self._stage_i, self._stage_t0 = 0, now
+            self._render_stage()
+            return
+        if 0 <= self._stage_i < i:                # закрываем предыдущий этап
+            self._stage_dur.setdefault(self._stage_i, now - self._stage_t0)
+        if i != self._stage_i:
+            self._stage_i, self._stage_t0 = i, now
+        self._render_stage()
+
+    def _render_stage(self):
+        lines = []
+        now = time.time()
+        for k, name in enumerate(self._stage_names()):
+            if k == self._stage_i and self._stage_err:
+                mark = "✗"
+            elif k == 3 and self._stage_i >= 3:
+                mark = "✓"
+            elif k in self._stage_dur or k < self._stage_i:
+                mark = "✓"
+            elif k == self._stage_i:
+                mark = "▶"
+            else:
+                mark = "○"
+            text = f"{mark} {k + 1}. {name}"
+            if k in self._stage_dur:
+                text += f" — {int(self._stage_dur[k])} с"
+            elif k == self._stage_i and k < 3 and now > self._stage_t0:
+                text += f"… {int(now - self._stage_t0)} с"
+            lines.append(text)
+        self.stage.setText("\n".join(lines))
 
     def on_prov(self, new):
         """Смена провайдера ИИ: у каждого своя модель, для API показываем поле ключа."""
@@ -448,8 +504,11 @@ class Main(QMainWindow):
         return hook
 
     def analyze(self, s, use_ai, model, chat=None):
+        self._need_dl = False
+        self.bus.stage.emit(0)                    # этап 1: источник (файл или скачивание)
         kind, data = core.detect(s)
         if kind == "url":
+            self._need_dl = True
             from yt_dlp import YoutubeDL
             self.bus.msg.emit("Скачиваю видео…")
             os.makedirs(core.DL_DIR, exist_ok=True)
@@ -465,10 +524,13 @@ class Main(QMainWindow):
             self.bus.msg.emit(f"Исходник сохранён: {data}")
         elif kind != "video":
             raise RuntimeError("Нужна ссылка на видео или путь к видеофайлу.")
+        self.bus.stage.emit(1)
         self.bus.msg.emit("Распознаю речь (при первом запуске модель скачивается ~480 МБ)…")
         segs = core.transcribe_cached(data, self.wmodel.currentText(), self.bus.msg.emit)
         if not segs:
+            self.bus.stage.emit(3)
             return data, segs, []                 # речи нет — ИИ подбирать нечего
+        self.bus.stage.emit(2)
         picks = []
         if use_ai:
             try:
@@ -477,6 +539,7 @@ class Main(QMainWindow):
                 self.bus.msg.emit(f"ИИ недоступен ({e}), режу по длине…")
         if not picks:
             picks = [(g, "", "", "") for g in core.plan_clips(segs, 25, 55)]
+        self.bus.stage.emit(3)
         return data, segs, [Clip(g[0][0], g[-1][1], t, cap, tags=tg) for g, t, cap, tg in picks]
 
     def find(self):
@@ -512,6 +575,8 @@ class Main(QMainWindow):
     def analyzed(self, r, e):
         self.set_busy(False)
         if e:
+            self._stage_err = True
+            self._render_stage()
             self.status.setText(f"Ошибка: {str(e)[-300:]}")
             return
         self.src, self.segs, self.clips = r
