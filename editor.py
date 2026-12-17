@@ -169,8 +169,10 @@ class Main(QMainWindow):
         self.b_find.clicked.connect(self.find)
         cfg = core.load_cfg()
         self.ai = QCheckBox("ИИ-подбор:")
+        self.ai.setChecked(cfg.get("ai_enabled", True))   # запоминаем прошлый выбор
         self.ai.setToolTip("Поручить выбор моментов нейросети: она найдёт самые сильные реплики\n"
-                           "и даст заголовки. Без галочки — обычная нарезка по длине.")
+                           "и даст заголовки. Без галочки — обычная нарезка по длине.\n"
+                           "Состояние галочки запоминается между запусками.")
         self.ai_prov = QComboBox()
         self.ai_prov.addItems([core.PROV_OLLAMA, core.PROV_API])
         self.ai_prov.setToolTip("Где считать:\n"
@@ -491,7 +493,7 @@ class Main(QMainWindow):
             self._ollama_model = self.model.text().strip() or self._ollama_model
         cfg = core.load_cfg()
         cfg.update(provider=prov, ollama_model=self._ollama_model, api_model=self._api_model,
-                   api_key=self.api_key.text().strip())
+                   api_key=self.api_key.text().strip(), ai_enabled=self.ai.isChecked())
         core.save_cfg(cfg)                     # ключ остаётся в %LOCALAPPDATA%, в git не попадает
         chat = self.ai_chat(cfg)
         self.set_busy(True)

@@ -619,6 +619,7 @@ class App(tk.Tk):
         self.lo, self.hi = tk.IntVar(value=25), tk.IntVar(value=55)
         self.ai, self.count = tk.BooleanVar(value=False), tk.IntVar(value=5)
         cfg = load_cfg()
+        self.ai.set(cfg.get("ai_enabled", True))          # запоминаем прошлый выбор
         self.ai_prov = tk.StringVar(value=cfg.get("provider", PROV_OLLAMA))
         self._ollama_model = cfg.get("ollama_model", "qwen3:8b")
         self._api_model = cfg.get("api_model", API_DEFAULT_MODEL)
@@ -721,7 +722,7 @@ class App(tk.Tk):
             self._ollama_model = self.ai_model.get().strip() or self._ollama_model
         cfg = load_cfg()
         cfg.update(provider=prov, ollama_model=self._ollama_model, ollama_url=self.ai_url.get().strip(),
-                   api_model=self._api_model, api_key=self.ai_key.get().strip())
+                   api_model=self._api_model, api_key=self.ai_key.get().strip(), ai_enabled=self.ai.get())
         save_cfg(cfg)                                    # ключ остаётся в %LOCALAPPDATA%, не в репозитории
         chat = make_chat(prov, self.ai_model.get().strip(), self.ai_url.get().strip(),
                          self.ai_key.get().strip()) if prov == PROV_API else None
