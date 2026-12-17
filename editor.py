@@ -13,8 +13,8 @@ from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QPlainTextEdit,
-                               QPushButton, QSlider, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
+                               QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget)
 
 import app as core
 
@@ -397,23 +397,27 @@ class Main(QMainWindow):
         return data, segs, [Clip(g[0][0], g[-1][1], t) for g, t in picks]
 
     def find(self):
-        s = self.srcbox.text().strip().strip('"')
-        if s and not self.busy:
-            prov = self.ai_prov.currentText()
-            if prov == core.PROV_API:
-                self._api_model = self.model.text().strip() or self._api_model
-            else:
-                self._ollama_model = self.model.text().strip() or self._ollama_model
-            cfg = core.load_cfg()
-            cfg.update(provider=prov, ollama_model=self._ollama_model, api_model=self._api_model,
-                       api_key=self.api_key.text().strip())
-            core.save_cfg(cfg)                     # ключ остаётся в %LOCALAPPDATA%, в git не попадает
-            chat = core.make_chat(prov, self.model.text().strip(),
-                                  cfg.get("ollama_url", "http://localhost:11434"),
-                                  self.api_key.text().strip()) if prov == core.PROV_API else None
-            self.set_busy(True)
-            self.status.setText("Анализ видео, это может занять несколько минут…")
-            self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat), self.analyzed)
+        if self.busy:
+            return
+        s = self.srcbox.text().strip().strip('"') or self.src
+        if not s:
+            self.status.setText("Сначала откройте видео («Открыть файл…») или вставьте ссылку.")
+            return
+        prov = self.ai_prov.currentText()
+        if prov == core.PROV_API:
+            self._api_model = self.model.text().strip() or self._api_model
+        else:
+            self._ollama_model = self.model.text().strip() or self._ollama_model
+        cfg = core.load_cfg()
+        cfg.update(provider=prov, ollama_model=self._ollama_model, api_model=self._api_model,
+                   api_key=self.api_key.text().strip())
+        core.save_cfg(cfg)                     # ключ остаётся в %LOCALAPPDATA%, в git не попадает
+        chat = core.make_chat(prov, self.model.text().strip(),
+                              cfg.get("ollama_url", "http://localhost:11434"),
+                              self.api_key.text().strip()) if prov == core.PROV_API else None
+        self.set_busy(True)
+        self.status.setText("Анализ видео, это может занять несколько минут…")
+        self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat), self.analyzed)
 
     def analyzed(self, r, e):
         self.set_busy(False)
@@ -424,10 +428,19 @@ class Main(QMainWindow):
         self.player.setSource(QUrl.fromLocalFile(self.src))
         self.refill()
         if not self.segs:
-            self.status.setText("Речь не распознана (в видео нет речи) — ИИ подбирать нечего. "
-                               "Добавляйте клипы вручную кнопкой «+ Клип с текущего места».")
+            self.status.setText("Речь не распознана (в видео нет речи) — ИИ подбирать нечего.")
+            QMessageBox.information(
+                self, "Речь не распознана",
+                "В видео нет речи — распознать нечего, ИИ подбирать не нужно.\n\n"
+                "• Клипы добавляются вручную: поставьте плеер на нужное место\n"
+                "  и нажмите «+ Клип с текущего места»;\n"
+                "• ИИ-подбор работает только на видео, где кто-то говорит.")
         elif not self.clips:
             self.status.setText("Клипы не найдены. Добавляйте вручную кнопкой «+ Клип с текущего места».")
+            QMessageBox.information(
+                self, "Клипы не найдены",
+                "Модель не нашла подходящих фрагментов.\n"
+                "Добавляйте клипы вручную кнопкой «+ Клип с текущего места».")
         else:
             self.status.setText(f"Найдено клипов: {len(self.clips)}. Выберите клип в списке и правьте.")
 
