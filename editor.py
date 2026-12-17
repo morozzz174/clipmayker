@@ -149,8 +149,25 @@ class Main(QMainWindow):
         b_open.clicked.connect(self.open_file)
         self.b_find = QPushButton("Найти моменты")
         self.b_find.clicked.connect(self.find)
-        self.ai = QCheckBox("ИИ-подбор (Ollama):")
-        self.model = QLineEdit("qwen3:8b")
+        cfg = core.load_cfg()
+        self.ai = QCheckBox("ИИ-подбор:")
+        self.ai_prov = QComboBox()
+        self.ai_prov.addItems([core.PROV_OLLAMA, core.PROV_API])
+        self._shown_prov = cfg.get("provider", core.PROV_OLLAMA)
+        if self._shown_prov not in (core.PROV_OLLAMA, core.PROV_API):
+            self._shown_prov = core.PROV_OLLAMA
+        self.ai_prov.setCurrentText(self._shown_prov)
+        self._ollama_model = cfg.get("ollama_model", "qwen3:8b")
+        self._api_model = cfg.get("api_model", core.API_DEFAULT_MODEL)
+        self.model = QLineEdit(self._api_model if self._shown_prov == core.PROV_API else self._ollama_model)
+        self.model.setToolTip("Модель ИИ для подбора моментов")
+        self.api_key = QLineEdit(cfg.get("api_key", ""))
+        self.api_key.setEchoMode(QLineEdit.Password)
+        self.api_key.setPlaceholderText("Ключ API (openrouter.ai/keys)")
+        self.api_key.setToolTip("Ключ OpenRouter. Бесплатные модели: openrouter/free, "
+                                "z-ai/glm-5.3:free, google/gemma-4-31b-it:free")
+        self.api_key.setVisible(self._shown_prov == core.PROV_API)
+        self.ai_prov.currentTextChanged.connect(self.on_prov)
         self.wmodel = QComboBox()
         self.wmodel.addItems(["tiny", "base", "small", "medium"])
         self.wmodel.setCurrentText("small")
@@ -216,7 +233,8 @@ class Main(QMainWindow):
 
         left = box(QVBoxLayout, self.srcbox, box(QHBoxLayout, b_open, self.b_find),
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
-                   box(QHBoxLayout, self.ai, self.model),
+                   box(QHBoxLayout, self.ai, self.ai_prov, self.model),
+                   box(QHBoxLayout, self.api_key),
                    self.lst, box(QHBoxLayout, b_add, b_del))
         mid = box(QVBoxLayout, self.vw, self.slider, box(QHBoxLayout, b_play, b_s, b_e),
                   box(QHBoxLayout, QLabel("Начало"), self.sp_s, QLabel("Конец"), self.sp_e))
@@ -247,6 +265,19 @@ class Main(QMainWindow):
         self.busy = v
         for b in self.btns:
             b.setEnabled(not v)
+
+    def on_prov(self, new):
+        """Смена провайдера ИИ: у каждого своя модель, для API показываем поле ключа."""
+        if new == self._shown_prov:
+            return
+        if new == core.PROV_API:
+            self._ollama_model = self.model.text().strip() or self._ollama_model
+            self.model.setText(self._api_model)
+        else:
+            self._api_model = self.model.text().strip() or self._api_model
+            self.model.setText(self._ollama_model)
+        self._shown_prov = new
+        self.api_key.setVisible(new == core.PROV_API)
 
     def cur(self):
         i = self.lst.currentRow()
@@ -339,7 +370,7 @@ class Main(QMainWindow):
             self.music.setText(p)
 
     # --- поиск моментов ---
-    def analyze(self, s, use_ai, model):
+    def analyze(self, s, use_ai, model, chat=None):
         kind, data = core.detect(s)
         if kind == "url":
             from yt_dlp import YoutubeDL
@@ -353,10 +384,12 @@ class Main(QMainWindow):
             raise RuntimeError("Нужна ссылка на видео или путь к видеофайлу.")
         self.bus.msg.emit("Распознаю речь (при первом запуске модель скачивается ~480 МБ)…")
         segs = core.transcribe_cached(data, self.wmodel.currentText(), self.bus.msg.emit)
+        if not segs:
+            return data, segs, []                 # речи нет — ИИ подбирать нечего
         picks = []
         if use_ai:
             try:
-                picks = core.ai_pick(segs, 25, 55, 6, model, "http://localhost:11434", self.bus.msg.emit)
+                picks = core.ai_pick(segs, 25, 55, 6, model, "http://localhost:11434", self.bus.msg.emit, chat)
             except Exception as e:
                 self.bus.msg.emit(f"ИИ недоступен ({e}), режу по длине…")
         if not picks:
@@ -366,9 +399,21 @@ class Main(QMainWindow):
     def find(self):
         s = self.srcbox.text().strip().strip('"')
         if s and not self.busy:
+            prov = self.ai_prov.currentText()
+            if prov == core.PROV_API:
+                self._api_model = self.model.text().strip() or self._api_model
+            else:
+                self._ollama_model = self.model.text().strip() or self._ollama_model
+            cfg = core.load_cfg()
+            cfg.update(provider=prov, ollama_model=self._ollama_model, api_model=self._api_model,
+                       api_key=self.api_key.text().strip())
+            core.save_cfg(cfg)                     # ключ остаётся в %LOCALAPPDATA%, в git не попадает
+            chat = core.make_chat(prov, self.model.text().strip(),
+                                  cfg.get("ollama_url", "http://localhost:11434"),
+                                  self.api_key.text().strip()) if prov == core.PROV_API else None
             self.set_busy(True)
             self.status.setText("Анализ видео, это может занять несколько минут…")
-            self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip()), self.analyzed)
+            self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat), self.analyzed)
 
     def analyzed(self, r, e):
         self.set_busy(False)
@@ -378,7 +423,13 @@ class Main(QMainWindow):
         self.src, self.segs, self.clips = r
         self.player.setSource(QUrl.fromLocalFile(self.src))
         self.refill()
-        self.status.setText(f"Найдено клипов: {len(self.clips)}. Выберите клип в списке и правьте.")
+        if not self.segs:
+            self.status.setText("Речь не распознана (в видео нет речи) — ИИ подбирать нечего. "
+                               "Добавляйте клипы вручную кнопкой «+ Клип с текущего места».")
+        elif not self.clips:
+            self.status.setText("Клипы не найдены. Добавляйте вручную кнопкой «+ Клип с текущего места».")
+        else:
+            self.status.setText(f"Найдено клипов: {len(self.clips)}. Выберите клип в списке и правьте.")
 
     # --- предпросмотр и сохранение ---
     def preview(self):

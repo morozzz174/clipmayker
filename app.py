@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import tkinter as tk
 from tkinter import filedialog, ttk
@@ -157,6 +158,76 @@ def ollama_chat(url, model, system, user, timeout=900):
         return json.loads(r.read().decode("utf-8"))["message"]["content"]
 
 
+# --- настройки ИИ: провайдер, модель и ключ API ---
+# хранятся в %LOCALAPPDATA%\ClipMaker\config.json — вне репозитория, в git не попадают
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+PROV_OLLAMA, PROV_API = "Ollama (локально)", "API (OpenRouter)"
+API_DEFAULT_MODEL = "openrouter/free"     # маршрутизатор: сам выбирает бесплатную модель
+API_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+def load_cfg():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_cfg(cfg):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def openrouter_chat(model, system, user, api_key, timeout=300):
+    """Запрос к API OpenRouter (формат OpenAI): https://openrouter.ai/docs"""
+    key = (api_key or "").strip()
+    if not key:
+        raise RuntimeError("не задан ключ API — вставьте его в поле «Ключ API»")
+    body = json.dumps({"model": model, "temperature": 0.3,
+                       "messages": [{"role": "system", "content": system},
+                                    {"role": "user", "content": user}]}).encode("utf-8")
+    req = urllib.request.Request(API_URL, data=body,
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": f"Bearer {key}",
+                                          "HTTP-Referer": "https://github.com/morozzz174/clipmayker",
+                                          "X-Title": "ClipMaker"})
+    last = None
+    for att in range(1, 4):                      # 429/5xx — временные, повторяем
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                j = json.load(r)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            last = RuntimeError(f"API вернул {e.code}: {detail}")
+            if e.code not in (429, 500, 502, 503, 504):
+                raise last                        # ключ/модель/кредиты — повтор бессмысленен
+            time.sleep(4 * att)
+            continue
+        except Exception as e:
+            last = RuntimeError(f"нет связи с openrouter.ai: {e}")
+            time.sleep(4 * att)
+            continue
+        msg = (j.get("choices") or [{}])[0].get("message") or {}
+        out = (msg.get("content") or "").strip() or (msg.get("reasoning") or "").strip()
+        if out:
+            return out
+        last = RuntimeError(f"модель {model} вернула пустой ответ: {str(j)[:200]}")
+        time.sleep(2 * att)
+    raise last
+
+
+def make_chat(provider, model, url="", key=""):
+    """Функция (system, user) -> ответ модели для выбранного провайдера."""
+    if provider == PROV_API:
+        return lambda s, u: openrouter_chat(model, s, u, key)
+    return lambda s, u: ollama_chat(url, model, s, u)
+
+
 def parse_clips(raw):
     raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
     m = re.search(r"\{.*\}", raw, flags=re.S)
@@ -190,7 +261,9 @@ def fit(segs, a, b, lo, hi):
     return (a, b) if lo * 0.6 <= d <= hi * 1.3 else None
 
 
-def ai_pick(segs, lo, hi, count, model, url, log):
+def ai_pick(segs, lo, hi, count, model, url, log, chat=None):
+    """Подбор моментов моделью. chat — функция (system, user) -> ответ;
+    если не передана, используется локальный Ollama (model, url)."""
     cands = []
     for wi, win in enumerate(windows(segs), 1):
         first, last = win[0][0], win[-1][0]
@@ -201,7 +274,8 @@ def ai_pick(segs, lo, hi, count, model, url, log):
                 f"включительно, длительность {lo}-{hi} секунд. Фрагменты не должны пересекаться. "
                 'Ответь JSON вида {"clips":[{"start":номер,"end":номер,"score":от 1 до 10,"title":"короткий заголовок"}]}')
         try:
-            items = parse_clips(ollama_chat(url, model, AI_SYSTEM, user))
+            raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+            items = parse_clips(raw)
         except Exception as e:
             log(f"  часть {wi} пропущена: {e}")
             continue
@@ -501,7 +575,14 @@ class App(tk.Tk):
         self.model = tk.StringVar(value="small")
         self.lo, self.hi = tk.IntVar(value=25), tk.IntVar(value=55)
         self.ai, self.count = tk.BooleanVar(value=False), tk.IntVar(value=5)
-        self.ai_model, self.ai_url = tk.StringVar(value="qwen3:8b"), tk.StringVar(value="http://localhost:11434")
+        cfg = load_cfg()
+        self.ai_prov = tk.StringVar(value=cfg.get("provider", PROV_OLLAMA))
+        self._ollama_model = cfg.get("ollama_model", "qwen3:8b")
+        self._api_model = cfg.get("api_model", API_DEFAULT_MODEL)
+        self.ai_model = tk.StringVar(value=self._api_model if cfg.get("provider") == PROV_API
+                                     else self._ollama_model)
+        self.ai_url = tk.StringVar(value=cfg.get("ollama_url", "http://localhost:11434"))
+        self.ai_key = tk.StringVar(value=cfg.get("api_key", ""))
 
         g = ttk.Frame(self)
         g.pack(fill="x", **pad)
@@ -526,10 +607,23 @@ class App(tk.Tk):
         f2.grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
         ttk.Checkbutton(f2, text="Подбирать лучшие моменты через ИИ (Ollama). Макс. роликов:", variable=self.ai).pack(side="left")
         ttk.Spinbox(f2, from_=1, to=30, textvariable=self.count, width=4).pack(side="left", padx=6)
-        ttk.Label(g, text="Модель Ollama").grid(row=6, column=0, sticky="w")
+        self.ai_model_lbl = ttk.Label(g, text="Модель Ollama")
+        self.ai_model_lbl.grid(row=6, column=0, sticky="w")
         ttk.Entry(g, textvariable=self.ai_model).grid(row=6, column=1, sticky="ew", padx=6, pady=2)
-        ttk.Label(g, text="Адрес Ollama").grid(row=7, column=0, sticky="w")
-        ttk.Entry(g, textvariable=self.ai_url).grid(row=7, column=1, sticky="ew", padx=6, pady=2)
+        self.ai_url_lbl = ttk.Label(g, text="Адрес Ollama")
+        self.ai_url_lbl.grid(row=7, column=0, sticky="w")
+        self.ai_url_ent = ttk.Entry(g, textvariable=self.ai_url)
+        self.ai_url_ent.grid(row=7, column=1, sticky="ew", padx=6, pady=2)
+        ttk.Label(g, text="ИИ-провайдер").grid(row=8, column=0, sticky="w")
+        ttk.Combobox(g, textvariable=self.ai_prov, values=[PROV_OLLAMA, PROV_API],
+                     state="readonly").grid(row=8, column=1, sticky="ew", padx=6, pady=2)
+        self.ai_key_lbl = ttk.Label(g, text="Ключ API (openrouter.ai/keys)")
+        self.ai_key_lbl.grid(row=9, column=0, sticky="w")
+        self.ai_key_ent = ttk.Entry(g, textvariable=self.ai_key, show="*")
+        self.ai_key_ent.grid(row=9, column=1, sticky="ew", padx=6, pady=2)
+        self._shown_prov = self.ai_prov.get()
+        self.ai_prov.trace_add("write", self.on_prov)
+        self.on_prov()                     # показать поля выбранного провайдера
 
         self.btn = ttk.Button(self, text="Создать ролики", command=self.start)
         self.btn.pack(**pad)
@@ -542,6 +636,24 @@ class App(tk.Tk):
         if p:
             self.src.delete("1.0", "end")
             self.src.insert("1.0", p)
+
+    def on_prov(self, *_):
+        """Переключение Ollama/API: своя модель у каждого провайдера, показываем нужные поля."""
+        new = self.ai_prov.get()
+        if new != self._shown_prov:
+            if new == PROV_API:
+                self._ollama_model = self.ai_model.get().strip() or self._ollama_model
+                self.ai_model.set(self._api_model)
+            else:
+                self._api_model = self.ai_model.get().strip() or self._api_model
+                self.ai_model.set(self._ollama_model)
+            self._shown_prov = new
+        api = new == PROV_API
+        self.ai_model_lbl.config(text="Модель API (openrouter)" if api else "Модель Ollama")
+        self.ai_url_lbl.grid_remove() if api else self.ai_url_lbl.grid()
+        self.ai_url_ent.grid_remove() if api else self.ai_url_ent.grid()
+        self.ai_key_lbl.grid() if api else self.ai_key_lbl.grid_remove()
+        self.ai_key_ent.grid() if api else self.ai_key_ent.grid_remove()
 
     def poll(self):
         while not self.q.empty():
@@ -559,12 +671,23 @@ class App(tk.Tk):
             self.q.put("Вставьте источник: текст, ссылку или путь к файлу.")
             return
         self.btn.config(state="disabled")
+        prov = self.ai_prov.get()
+        if prov == PROV_API:
+            self._api_model = self.ai_model.get().strip() or API_DEFAULT_MODEL
+        else:
+            self._ollama_model = self.ai_model.get().strip() or self._ollama_model
+        cfg = load_cfg()
+        cfg.update(provider=prov, ollama_model=self._ollama_model, ollama_url=self.ai_url.get().strip(),
+                   api_model=self._api_model, api_key=self.ai_key.get().strip())
+        save_cfg(cfg)                                    # ключ остаётся в %LOCALAPPDATA%, не в репозитории
+        chat = make_chat(prov, self.ai_model.get().strip(), self.ai_url.get().strip(),
+                         self.ai_key.get().strip()) if prov == PROV_API else None
         args = (src, self.out.get(), VOICES[self.voice.get()], self.model.get(),
                 self.lo.get(), self.hi.get(), self.bg.get().strip().strip('"'),
-                self.ai.get(), self.ai_model.get().strip(), self.ai_url.get().strip(), self.count.get())
+                self.ai.get(), self.ai_model.get().strip(), self.ai_url.get().strip(), self.count.get(), chat)
         threading.Thread(target=self.work, args=args, daemon=True).start()
 
-    def work(self, src, out_dir, voice, model, lo, hi, bg, ai, ai_model, ai_url, count):
+    def work(self, src, out_dir, voice, model, lo, hi, bg, ai, ai_model, ai_url, count, chat=None):
         log = self.q.put
         try:
             if not (FFMPEG and FFPROBE):
@@ -584,13 +707,19 @@ class App(tk.Tk):
                 if kind == "video":
                     log("Распознаю речь (при первом запуске модель скачивается ~480 МБ, это долго)…")
                     segs = transcribe_cached(data, model, log)
+                    if not segs:
+                        log("Речь не распознана (в видео нет речи или она не разборчива) — нечего нарезать.")
                     picks = []
-                    if ai:
-                        log("Подбираю лучшие моменты через ИИ…")
+                    if ai and segs:
+                        log("Подбираю лучшие моменты через ИИ…" if not chat else
+                            "Подбираю лучшие моменты через ИИ (API)…")
                         try:
-                            picks = ai_pick(segs, lo, hi, count, ai_model, ai_url, log)
+                            picks = ai_pick(segs, lo, hi, count, ai_model, ai_url, log, chat)
                         except Exception as e:
-                            log(f"ИИ недоступен ({e}). Запустите Ollama и проверьте имя модели.")
+                            if chat:
+                                log(f"ИИ (API) недоступен: {e}")
+                            else:
+                                log(f"ИИ недоступен ({e}). Запустите Ollama и проверьте имя модели.")
                         if not picks:
                             log("ИИ ничего не выбрал, делаю обычную нарезку.")
                     if not picks:
