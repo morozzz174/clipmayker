@@ -46,6 +46,7 @@ DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"
 MODEL_ROOT = os.path.join(DATA_DIR, "models")
 TR_CACHE = os.path.join(DATA_DIR, "transcripts")
 TTS_CACHE = os.path.join(DATA_DIR, "tts")
+DL_DIR = os.path.join(DATA_DIR, "downloads")      # скачанные из интернета исходники
 # старое место (модели, скачанные до этого изменения) — переиспользуем, чтобы не качать заново
 MODEL_CANDIDATES = [MODEL_ROOT, os.path.join(APP_DIR, "data", "models")]
 

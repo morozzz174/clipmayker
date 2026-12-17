@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
@@ -157,6 +158,9 @@ class Main(QMainWindow):
         b_open = QPushButton("Открыть файл…")
         b_open.setToolTip("Выбрать видеофайл с компьютера")
         b_open.clicked.connect(self.open_file)
+        b_dl = QPushButton("📂 Папка загрузок")
+        b_dl.setToolTip("Где лежат скачанные из интернета исходники:\n" + core.DL_DIR)
+        b_dl.clicked.connect(self.open_downloads)
         self.b_find = QPushButton("Найти моменты")
         self.b_find.setToolTip("Распознать речь и подобрать лучшие моменты.\n"
                                "С включённым «ИИ-подбор» нейросеть сама выберет сильные фрагменты, "
@@ -275,7 +279,8 @@ class Main(QMainWindow):
         self.sp_s.valueChanged.connect(lambda _: self.span(False))
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
 
-        left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, self.b_find),
+        left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, b_dl),
+                   self.b_find,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
                    box(QHBoxLayout, self.api_key),
@@ -404,6 +409,11 @@ class Main(QMainWindow):
             self.srcbox.setText(p)
             self.load_player(p)
 
+    def open_downloads(self):
+        """Открыть папку со скачанными исходниками в Проводнике."""
+        os.makedirs(core.DL_DIR, exist_ok=True)
+        os.startfile(core.DL_DIR)
+
     def load_player(self, p):
         """Сразу показываем видео в окне, чтобы плёнка не была чёрной до анализа."""
         if not p or not os.path.isfile(p):
@@ -440,12 +450,17 @@ class Main(QMainWindow):
         if kind == "url":
             from yt_dlp import YoutubeDL
             self.bus.msg.emit("Скачиваю видео…")
+            os.makedirs(core.DL_DIR, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            prefix = os.path.join(core.DL_DIR, f"src_{stamp}_")
             opts = {"format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "quiet": True,
-                    "outtmpl": os.path.join(self.wd, "src.%(ext)s"), "merge_output_format": "mp4",
+                    "outtmpl": prefix + "%(title).60B.%(ext)s", "merge_output_format": "mp4",
                     "progress_hooks": [self._dl_hook(self.bus)]}
             with YoutubeDL(opts) as y:
                 y.download([data])
-            data = glob.glob(os.path.join(self.wd, "src.*"))[0]
+            got = glob.glob(glob.escape(prefix) + "*")
+            data = got[0] if got else glob.glob(os.path.join(self.wd, "src.*"))[0]
+            self.bus.msg.emit(f"Исходник сохранён: {data}")
         elif kind != "video":
             raise RuntimeError("Нужна ссылка на видео или путь к видеофайлу.")
         self.bus.msg.emit("Распознаю речь (при первом запуске модель скачивается ~480 МБ)…")
