@@ -24,3 +24,5 @@ _*.srt
 *.srt
 voice.mp3
 files.zip
+/*.mp4
+/*.mp3

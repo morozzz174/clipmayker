@@ -44,6 +44,7 @@ STYLE = "FontName=Arial,FontSize=11,Bold=1,Outline=2,Alignment=2,MarginV=55"
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ClipMaker")
 MODEL_ROOT = os.path.join(DATA_DIR, "models")
 TR_CACHE = os.path.join(DATA_DIR, "transcripts")
+TTS_CACHE = os.path.join(DATA_DIR, "tts")
 # старое место (модели, скачанные до этого изменения) — переиспользуем, чтобы не качать заново
 MODEL_CANDIDATES = [MODEL_ROOT, os.path.join(APP_DIR, "data", "models")]
 
@@ -411,7 +412,7 @@ def make_clip(src, group, out, wd, idx):
          "-c:a", "aac", "-b:a", "160k", out], cwd=wd)
 
 
-async def tts(text, voice, mp3, srt_path):
+async def _tts_once(text, voice, mp3, srt_path):
     import edge_tts
     sub = edge_tts.SubMaker()
     with open(mp3, "wb") as f:
@@ -424,9 +425,48 @@ async def tts(text, voice, mp3, srt_path):
         f.write(sub.get_srt())
 
 
-def make_text_video(text, voice, bg, out, wd, idx):
+def tts(text, voice, mp3, srt_path, log=None):
+    """Озвучка текста (edge-tts) с кэшем и повторами.
+
+    Сервис Microsoft иногда рвёт соединение (close code 1006 / rate limit) —
+    повторяем с паузой, а готовый результат кладём в кэш, чтобы при
+    предпросмотре/сохранении один и тот же текст не запрашивался заново.
+    """
+    log = log or (lambda m: None)
+    key = hashlib.sha1(f"{voice}|{text}".encode("utf-8")).hexdigest()[:24]
+    c_mp3, c_srt = os.path.join(TTS_CACHE, key + ".mp3"), os.path.join(TTS_CACHE, key + ".srt")
+    if os.path.exists(c_mp3) and os.path.exists(c_srt) and os.path.getsize(c_mp3) > 500:
+        os.makedirs(os.path.dirname(os.path.abspath(mp3)) or ".", exist_ok=True)
+        shutil.copyfile(c_mp3, mp3)
+        shutil.copyfile(c_srt, srt_path)
+        log("Озвучка найдена в кэше, сеть не нужна.")
+        return
+    last = None
+    for attempt in range(1, 6):
+        try:
+            asyncio.run(_tts_once(text, voice, mp3, srt_path))
+            if not os.path.exists(mp3) or os.path.getsize(mp3) < 500:
+                raise IOError("сервер вернул пустой файл озвучки")
+            os.makedirs(TTS_CACHE, exist_ok=True)
+            shutil.copyfile(mp3, c_mp3)
+            shutil.copyfile(srt_path, c_srt)
+            return
+        except Exception as e:
+            last = e
+            log(f"Озвучка: попытка {attempt}/5 — {e}")
+            if attempt < 5:
+                time.sleep(min(3 * attempt, 15))
+    raise RuntimeError(
+        "Не удалось получить озвучку (edge-tts). Обычно это временная проблема "
+        "на стороне сервиса или ограничение по IP: подождите несколько минут, "
+        "смените голос или сеть/VPN. Подробности: "
+        "github.com/rany2/edge-tts/blob/master/TROUBLESHOOTING.md\n"
+        f"Последняя ошибка: {last}")
+
+
+def make_text_video(text, voice, bg, out, wd, idx, log=None):
     mp3, srt = os.path.join(wd, f"v{idx}.mp3"), f"v{idx}.srt"
-    asyncio.run(tts(text, voice, mp3, os.path.join(wd, srt)))
+    tts(text, voice, mp3, os.path.join(wd, srt), log)
     dur = float(run([FFPROBE, "-v", "error", "-show_entries", "format=duration",
                      "-of", "csv=p=0", mp3]).strip())
     ext = os.path.splitext(bg)[1].lower() if bg else ""
@@ -568,7 +608,7 @@ class App(tk.Tk):
                     for i, part in enumerate(parts, 1):
                         log(f"Озвучка и сборка {i}/{len(parts)}…")
                         make_text_video(part, voice, bg if os.path.isfile(bg) else "",
-                                        os.path.join(out_dir, f"{base}_{i:02}.mp4"), wd, i)
+                                        os.path.join(out_dir, f"{base}_{i:02}.mp4"), wd, i, log)
                         made += 1
             log(f"Готово. Роликов: {made}. Папка: {out_dir}")
             if hasattr(os, "startfile"):

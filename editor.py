@@ -1,6 +1,5 @@
 """Редактор роликов 9:16: видно нарезку, можно менять границы, текст, озвучку и музыку.
 Запуск: python editor.py   (рядом должен лежать app.py)"""
-import asyncio
 import glob
 import os
 import re
@@ -54,20 +53,33 @@ def box(cls, *items):
     return lay
 
 
+def has_audio(path):
+    """Есть ли в файле аудиодорожка (тихое видео не должно ломать рендер)."""
+    if not core.FFPROBE:
+        return True
+    try:
+        out = core.run([core.FFPROBE, "-v", "error", "-select_streams", "a",
+                        "-show_entries", "stream=index", "-of", "csv=p=0", path])
+        return bool(out.strip())
+    except Exception:
+        return True
+
+
 def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False):
     """Собираем ролик 9:16 ровно с теми настройками, что видны в окне."""
     dur = c.end - c.start
     ins = ["-ss", f"{c.start:.2f}", "-t", f"{dur:.2f}", "-i", src]
     aud, n = [], 1                      # (номер входа, громкость)
-    if not c.mute:
+    src_audio = has_audio(src)
+    if not c.mute and src_audio:
         aud.append((0, 1.0))
-    if c.music:
+    if c.music and os.path.isfile(c.music):
         ins += ["-stream_loop", "-1", "-i", c.music]
         aud.append((n, c.mvol))
         n += 1
     if c.voice.strip():
         mp3 = os.path.join(wd, "voice.mp3")
-        asyncio.run(core.tts(c.voice, core.VOICES[voice_name], mp3, os.path.join(wd, "voice.srt")))
+        core.tts(c.voice, core.VOICES[voice_name], mp3, os.path.join(wd, "voice.srt"))
         ins += ["-i", mp3]
         aud.append((n, 1.0))
         n += 1
