@@ -10,7 +10,8 @@ import threading
 import time
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPointF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
@@ -42,6 +43,7 @@ def sub_style(font="Arial", color="&H00FFFFFF"):
 ASS_SIZE = 53        # = FontSize 16 при PlayRes 288 (старые SRT): 16*960/288
 HILITE = "&H0000FFFF"          # жёлтая подсветка текущего слова (ASS в BGR)
 HILITE_DARK = "&H00FFFFFF"     # белая — если основной текст жёлтый
+HILITE_RGB = (255, 255, 0)     # то же жёлтое для превью в плеере
 
 
 def ass_ts(t):
@@ -93,6 +95,102 @@ def write_ass(path, sub, font, color):
         for s, e, txt in ev:
             if e > s:
                 f.write(f"Dialogue: 0,{ass_ts(s)},{ass_ts(e)},Default,,0,0,0,,{txt}\n")
+
+
+def ass_rgb(color):
+    """Цвет ASS (&H00BBGGRR) -> (r, g, b) для рисования в плеере."""
+    s = str(color).replace("&H", "").replace("&h", "").replace("&", "").strip()
+    try:
+        return int(s[6:8], 16), int(s[4:6], 16), int(s[2:4], 16)
+    except Exception:
+        return 255, 255, 255
+
+
+class OverlayText(QWidget):
+    """Текст поверх видео с чёрной обводкой — как в готовом ролике.
+
+    tokens — [(слово, подсветить)]; pos «top» — как текст сверху (\\an8),
+    «bottom» — как субтитры. Размер шрифта — доля высоты кадра (в рендере
+    это 46-53 px на 960), поэтому превью выглядит как итоговый MP4.
+    """
+
+    def __init__(self, parent=None, pos="top", ratio=0.05):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._tokens, self._rgb, self._pos, self._ratio = [], (255, 255, 255), pos, ratio
+        self.family = "Arial"
+        self.hide()
+
+    def set_tokens(self, tokens, rgb, family=None):
+        if family:
+            self.family = family
+        self._tokens, self._rgb = tokens or [], rgb or (255, 255, 255)
+        self.setVisible(bool(self._tokens))
+        if self._tokens:
+            self.raise_()
+        self.update()
+
+    def paintEvent(self, _):
+        if not self._tokens:
+            return
+        h = self.height()
+        f = QFont(self.family)
+        f.setBold(True)
+        f.setPixelSize(max(11, int(h * self._ratio)))
+        fm = QFontMetrics(f)
+        maxw = max(self.width() - 20, 60)
+        # разбивка на строки по словам — как делает libass
+        lines, cur, wsum = [], [], 0
+        for tok in self._tokens:
+            tw, sp = fm.horizontalAdvance(tok[0]), (fm.horizontalAdvance(" ") if cur else 0)
+            if cur and wsum + sp + tw > maxw:
+                lines.append(cur)
+                cur, wsum = [], 0
+                sp = 0
+            cur.append(tok)
+            wsum += sp + tw
+        if cur:
+            lines.append(cur)
+        lh = fm.height()
+        total = lh * len(lines)
+        pad = max(6, int(h * 0.045))                  # MarginV=45 на 960
+        y0 = pad if self._pos == "top" else max(pad, h - total - pad)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setFont(f)
+        sw = max(1.0, h * 2 / 960)                    # обводка 2px в рендере
+        for li, line in enumerate(lines):
+            lw = sum(fm.horizontalAdvance(t[0]) for t in line) + fm.horizontalAdvance(" ") * (len(line) - 1)
+            x, y = (self.width() - lw) / 2, y0 + li * lh + fm.ascent()
+            for tok, hl in line:
+                path = QPainterPath()
+                path.addText(QPointF(x, y), f, tok)
+                p.setPen(QPen(QColor(0, 0, 0), sw))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)                       # сначала обводка
+                p.setPen(Qt.NoPen)
+                rgb = (255, 255, 255) if hl and self._rgb == HILITE_RGB else \
+                      (HILITE_RGB if hl else self._rgb)
+                p.setBrush(QColor(*rgb))
+                p.fillPath(path, QColor(*rgb))
+                x += fm.horizontalAdvance(tok) + fm.horizontalAdvance(" ")
+
+
+class VideoStage(QWidget):
+    """Видео + живой текст поверх: подписи переносятся при изменении размера."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(480, 270)
+        self.setStyleSheet("background-color:#101820;")   # тёмная подложка, как в ролике
+        self.vw = QVideoWidget(self)
+        self.cap = OverlayText(self, "top", 0.049)     # текст сверху (как {\an8})
+        self.sub = OverlayText(self, "bottom", 0.055)  # субтитры внизу
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        for wdg in (self.vw, self.cap, self.sub):
+            wdg.setGeometry(self.rect())
 
 
 @dataclass
@@ -402,11 +500,10 @@ class Main(QMainWindow):
         b_del = QPushButton("Удалить клип")
         b_del.clicked.connect(self.del_clip)
 
-        self.vw = QVideoWidget()
-        self.vw.setMinimumSize(480, 270)
+        self.vstage = VideoStage()               # видео + живой текст поверх
         self.player, self.ao = QMediaPlayer(self), QAudioOutput(self)
         self.player.setAudioOutput(self.ao)
-        self.player.setVideoOutput(self.vw)
+        self.player.setVideoOutput(self.vstage.vw)
         self.slider = QSlider(Qt.Horizontal)
         self.slider.sliderMoved.connect(self.player.setPosition)
         self.player.durationChanged.connect(lambda d: self.slider.setRange(0, d))
@@ -500,6 +597,9 @@ class Main(QMainWindow):
             sig.connect(self.push)
         self.sp_s.valueChanged.connect(lambda _: self.span(False))
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
+        # шрифт/цвет общие для всех клипов — перерисовываем текст на лету
+        for sig in (self.font.currentTextChanged, self.color.currentTextChanged):
+            sig.connect(lambda *_: self.update_overlay(self.player.position()))
 
         left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, b_dl),
                    self.b_find, self.stage,
@@ -507,7 +607,7 @@ class Main(QMainWindow):
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
                    box(QHBoxLayout, self.api_key),
                    self.lst, box(QHBoxLayout, b_add, b_del))
-        mid = box(QVBoxLayout, self.vw, self.slider, box(QHBoxLayout, b_play, b_s, b_e),
+        mid = box(QVBoxLayout, self.vstage, self.slider, box(QHBoxLayout, b_play, b_s, b_e),
                   box(QHBoxLayout, QLabel("Начало"), self.sp_s, QLabel("Конец"), self.sp_e))
         right = box(QVBoxLayout, QLabel("Название"), self.ttl, QLabel("Текст сверху"), self.caption,
                     QLabel("Хештеги (для описания)"), self.tags,
@@ -630,6 +730,7 @@ class Main(QMainWindow):
         self.mute.setChecked(c.mute)
         self.loading = False
         self.player.setPosition(int(c.start * 1000))
+        self.update_overlay(int(c.start * 1000))
 
     def push(self, *_):
         c = self.cur()
@@ -642,6 +743,7 @@ class Main(QMainWindow):
         c.mvol, c.mute = self.mvol.value() / 100, self.mute.isChecked()
         c.tags, c.track = self.tags.text(), self.track.isChecked()
         self.lst.item(self.lst.currentRow()).setText(label(self.lst.currentRow(), c))
+        self.update_overlay(self.player.position())
 
     def span(self, end):
         self.push()
@@ -654,6 +756,33 @@ class Main(QMainWindow):
         c = self.cur()
         if c and self.player.playbackState() == QMediaPlayer.PlayingState and ms >= c.end * 1000:
             self.player.setPosition(int(c.start * 1000))   # крутим клип по кругу
+        self.update_overlay(ms)
+
+    def update_overlay(self, ms):
+        """Живое превью: текст сверху и субтитры поверх видео, как в рендере.
+
+        Показываем только то, что попадёт в ролик: текст — внутри границ клипа,
+        субтитры — по фразе на текущую секунду (в режиме «по словам» текущее
+        слово подсвечено, как в ASS-событии).
+        """
+        c, t = self.cur(), ms / 1000.0
+        col = ass_rgb(COLORS.get(self.color.currentText(), "&H00FFFFFF"))
+        fam = self.font.currentText()
+        inside = bool(c) and c.start <= t <= c.end
+        cap = [(w_, False) for w_ in c.caption.split()] if inside and c.caption.strip() else []
+        self.vstage.cap.set_tokens(cap, col, fam)
+        st = []
+        if inside and c.subs:
+            for s in self.segs:
+                if s[0] <= t < s[1]:
+                    words = s[3] if len(s) > 3 else []
+                    if c.submode == "по словам" and words:
+                        hl = max((i for i, (_, w0, _) in enumerate(words) if t >= w0), default=-1)
+                        st = [(w_, i == hl) for i, (w_, _, _) in enumerate(words)]
+                    else:
+                        st = [(w_, False) for w_ in s[2].split()]
+                    break
+        self.vstage.sub.set_tokens(st, col, fam)
 
     def toggle(self):
         if self.player.playbackState() == QMediaPlayer.PlayingState:
@@ -692,6 +821,7 @@ class Main(QMainWindow):
             return
         self.src = p
         self.player.setSource(QUrl.fromLocalFile(p))
+        self.update_overlay(self.player.position())
         self.status.setText("Видео загружено. Нажмите «Найти моменты», чтобы распознать речь.")
 
     def pick_music(self):
@@ -797,6 +927,7 @@ class Main(QMainWindow):
         self.src, self.segs, self.clips = r
         self.player.setSource(QUrl.fromLocalFile(self.src))
         self.refill()
+        self.update_overlay(self.player.position())
         if not self.segs:
             self.status.setText("Речь не распознана (в видео нет речи) — ИИ подбирать нечего.")
             QMessageBox.information(
