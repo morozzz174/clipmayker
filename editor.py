@@ -38,6 +38,63 @@ def sub_style(font="Arial", color="&H00FFFFFF"):
             f"OutlineColour=&H00000000,Outline=2,Shadow=1,Alignment=2,MarginV=45")
 
 
+# --- покадровые субтитры (ASS: событие на каждое слово) ---
+ASS_SIZE = 53        # = FontSize 16 при PlayRes 288 (старые SRT): 16*960/288
+HILITE = "&H0000FFFF"          # жёлтая подсветка текущего слова (ASS в BGR)
+HILITE_DARK = "&H00FFFFFF"     # белая — если основной текст жёлтый
+
+
+def ass_ts(t):
+    """Время ASS: H:MM:SS.CC (сотые доли секунды)."""
+    cs = int(round(max(t, 0) * 100))
+    h, cs = divmod(cs, 360000)
+    m, cs = divmod(cs, 6000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02}:{s:02}.{cs:02}"
+
+
+def ass_esc(s):
+    """Экранирование текста события ASS (фигурные скобки — это теги)."""
+    return str(s).replace("{", "(").replace("}", ")").replace("\r", " ").replace("\n", "\\N")
+
+
+def write_ass(path, sub, font, color):
+    """Субтитры по словам: событие на каждое слово, текущее подсвечено.
+
+    sub — [(start, end, text, words)] уже в секундах клипа. Стиль записан
+    в самом файле (PlayRes 540x960), force_style не нужен.
+    """
+    hilite = HILITE_DARK if color == HILITE else HILITE
+    ev = []
+    for a, b, t, words in sub:
+        ws = [w for w in (words or []) if len(w) >= 3 and w[2] > w[1]]
+        if not ws:                                   # без слов — фраза целиком
+            ev.append((a, b, ass_esc(t)))
+            continue
+        for k, w in enumerate(ws):
+            start = max(a, min(w[1], b))
+            # держим событие до начала следующего слова — без мигания пауз
+            end = ws[k + 1][1] if k + 1 < len(ws) else b
+            end = max(min(end, b), start + 0.05)
+            parts = [f"{{\\c{hilite}&\\b1}}{ass_esc(str(x[0]))}{{\\c{color}&\\b0}}"
+                     if j == k else ass_esc(str(x[0])) for j, x in enumerate(ws)]
+            ev.append((start, end, " ".join(parts)))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("[Script Info]\nScriptType: v4.00+\nPlayResX: 540\nPlayResY: 960\n"
+                "WrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n"
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+                "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                f"Style: Default,{font},{ASS_SIZE},{color},&H000000FF,&H00000000,"
+                "&H7F000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,45,1\n\n"
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
+                "MarginV, Effect, Text\n")
+        for s, e, txt in ev:
+            if e > s:
+                f.write(f"Dialogue: 0,{ass_ts(s)},{ass_ts(e)},Default,,0,0,0,,{txt}\n")
+
+
 @dataclass
 class Clip:
     start: float
@@ -51,6 +108,7 @@ class Clip:
     mute: bool = False
     tags: str = ""
     track: bool = True            # кадр сдвигается за героем (автокадр)
+    submode: str = "по фразам"    # «по фразам» — строка целиком, «по словам» — покадровые
 
 
 def fmt(t):
@@ -192,8 +250,16 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
         ins += ["-i", mp3]
         aud.append((n, 1.0))
         n += 1
-    sub = [(max(a, c.start) - c.start, min(b, c.end) - c.start, t) for a, b, t in segs if b > c.start and a < c.end]
-    core.write_srt(os.path.join(wd, "s.srt"), sub)
+    sub = []
+    for s in segs:
+        a, b = s[0], s[1]
+        if b <= c.start or a >= c.end:
+            continue
+        # слова храним в абсолютных секундах исходника — приводим к клипу
+        words = [[w[0], max(w[1], c.start) - c.start, min(w[2], c.end) - c.start]
+                 for w in (s[3] if len(s) > 3 else []) if len(w) >= 3]
+        words = [w for w in words if w[2] > w[1]]
+        sub.append((max(a, c.start) - c.start, min(b, c.end) - c.start, s[2], words))
     # {\an8} в тексте — надёжно ставит строку сверху по центру: в этом сборке
     # ffmpeg force_style с Alignment=8/5 ведёт себя неправильно, а тег в
     # диалоге перебивает стиль всегда.
@@ -203,7 +269,13 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
     x = subject_offset(src, c.start, c.end) if c.track else "(iw-ow)/2"
     vf = f"crop=min(iw\\,ih*9/16):ih:x={x}:y=0,scale={W}:{H},setsar=1"
     if c.subs and sub:
-        vf += f",subtitles=s.srt:force_style='{sub_style(font, color)}'"
+        if c.submode == "по словам" and any(s[3] for s in sub):
+            # стиль запишем в сам файл: force_style перебил бы Fontsize
+            write_ass(os.path.join(wd, "s.ass"), sub, font, color)
+            vf += ",subtitles=s.ass"
+        else:
+            core.write_srt(os.path.join(wd, "s.srt"), [(a, b, t) for a, b, t, _ in sub])
+            vf += f",subtitles=s.srt:force_style='{sub_style(font, color)}'"
     if c.caption.strip():
         vf += f",subtitles=cap.srt:force_style='{cap_style(font, color)}'"
     cmd = [core.FFMPEG, "-y", *ins, "-vf", vf]
@@ -373,7 +445,17 @@ class Main(QMainWindow):
         self.color.setToolTip("Цвет текста поверх видео и субтитров\n"
                               "(чёрный и белый — с контурной обводкой, читаемо на любом фоне)")
         self.subs = QCheckBox("Субтитры из речи")
-        self.subs.setToolTip("Красивые субтитры по словам речи поверх видео")
+        self.subs.setToolTip("Красивые субтитры поверх видео, внизу по центру")
+        self.submode = QComboBox()
+        self.submode.addItems(["по фразам", "по словам"])
+        self.submode.setToolTip("По фразам — строка целиком.\n"
+                                "По словам — покадровые: текст фразы целиком,\n"
+                                "текущее слово подсвечено цветом (нужна речь в видео).")
+        b_clean = QPushButton("🧹 ИИ почистить субтитры")
+        b_clean.setToolTip("ИИ уберёт из расшифровки «эээ», слова-паразиты, повторы\n"
+                           "и опечатки — субтитры станут короче и читабельнее.\n"
+                           "Тайминги не меняются, речь в видео не трогается.")
+        b_clean.clicked.connect(self.clean_subs)
         self.track = QCheckBox("Следить за героем")
         self.track.setToolTip("Кадр 9:16 сдвигается за лицом: если герой в широком видео\n"
                               "стоит сбоку, ролик обрезается по нему, а не по центру.\n"
@@ -409,12 +491,12 @@ class Main(QMainWindow):
         b_all.clicked.connect(self.save_all)
         self.status = QLabel("Откройте видео или вставьте ссылку и нажмите «Найти моменты».")
         self.status.setWordWrap(True)
-        self.btns = [self.b_find, b_improve, b_pv, b_save, b_all]
+        self.btns = [self.b_find, b_improve, b_clean, b_pv, b_save, b_all]
 
         for sig in (self.ttl.textChanged, self.caption.textChanged, self.tags.textChanged,
                     self.voice.textChanged, self.music.textChanged,
                     self.mvol.valueChanged, self.subs.toggled, self.mute.toggled,
-                    self.track.toggled):
+                    self.submode.currentTextChanged, self.track.toggled):
             sig.connect(self.push)
         self.sp_s.valueChanged.connect(lambda _: self.span(False))
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
@@ -430,7 +512,8 @@ class Main(QMainWindow):
         right = box(QVBoxLayout, QLabel("Название"), self.ttl, QLabel("Текст сверху"), self.caption,
                     QLabel("Хештеги (для описания)"), self.tags,
                     box(QHBoxLayout, QLabel("Шрифт"), self.font, QLabel("Цвет"), self.color),
-                    self.subs, self.track,
+                    box(QHBoxLayout, self.subs, QLabel("режим:"), self.submode), b_clean,
+                    self.track,
                     QLabel("Озвучка"), self.voice, self.vname, QLabel("Музыка и громкость"),
                     box(QHBoxLayout, self.music, b_music), self.mvol, self.mute,
                     b_improve, b_pv, b_save, b_all, self.status)
@@ -539,6 +622,7 @@ class Main(QMainWindow):
         self.caption.setText(c.caption)
         self.tags.setText(c.tags)
         self.subs.setChecked(c.subs)
+        self.submode.setCurrentText(c.submode)
         self.track.setChecked(c.track)
         self.voice.setPlainText(c.voice)
         self.music.setText(c.music)
@@ -553,6 +637,7 @@ class Main(QMainWindow):
             return
         c.start, c.end = self.sp_s.value(), self.sp_e.value()
         c.title, c.caption, c.subs = self.ttl.text(), self.caption.text(), self.subs.isChecked()
+        c.submode = self.submode.currentText()
         c.voice, c.music = self.voice.toPlainText(), self.music.text().strip().strip('"')
         c.mvol, c.mute = self.mvol.value() / 100, self.mute.isChecked()
         c.tags, c.track = self.tags.text(), self.track.isChecked()
@@ -771,6 +856,33 @@ class Main(QMainWindow):
         elif had_voice:
             done += " (вашу озвучку не трогал)"
         self.status.setText(done + ".")
+
+    # --- ИИ чистит субтитры (всю расшифровку) ---
+    def clean_subs(self):
+        if self.busy:
+            return
+        if not self.segs:
+            self.status.setText("Сначала нажмите «Найти моменты» — чистить субтитры пока нечего.")
+            return
+        chat, model = self.ai_chat(), self.model.text().strip()
+        url = core.load_cfg().get("ollama_url", "http://localhost:11434")
+        segs = self.segs
+        self.set_busy(True)
+        self.status.setText("ИИ чистит субтитры…")
+        self.bg(lambda: core.ai_clean(segs, model, url, self.bus.msg.emit, chat), self.cleaned)
+
+    def cleaned(self, r, e):
+        self.set_busy(False)
+        if e:
+            self.status.setText(f"ИИ недоступен: {str(e)[-300:]}")
+            return
+        if not r or len(r) != len(self.segs):
+            self.status.setText("ИИ не смог почистить субтитры — текст остался прежним.")
+            return
+        n = sum(1 for a, b in zip(self.segs, r) if a[2] != b[2])
+        self.segs = r
+        self.status.setText(f"Субтитры почищены: изменено фраз {n} из {len(r)}. "
+                            "Сделайте предпросмотр, чтобы увидеть результат.")
 
     # --- предпросмотр и сохранение ---
     def preview(self):

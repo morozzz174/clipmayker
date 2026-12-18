@@ -93,7 +93,7 @@ def ts(t):
 
 def write_srt(path, items):
     with open(path, "w", encoding="utf-8") as f:
-        for i, (a, b, text) in enumerate(items, 1):
+        for i, (a, b, text, *_) in enumerate(items, 1):
             f.write(f"{i}\n{ts(a)} --> {ts(b)}\n{text}\n\n")
 
 
@@ -321,7 +321,7 @@ def ai_improve(fragment, model, url, log, chat=None):
     fragment — реплики клипа [(t0, t1, text)]. Возвращает словарь с ключами
     title / caption / tags / voice (пустая строка, если модель не дала).
     """
-    text = "\n".join(f"{a:.0f}-{b:.0f}с: {t}" for a, b, t in fragment)
+    text = "\n".join(f"{a:.0f}-{b:.0f}с: {t}" for a, b, t, *_ in fragment)
     user = (f"Фрагмент вертикального видео (реплики с таймкодами):\n{text}\n\n"
             "Придумай для этого фрагмента:\n"
             "- title: цепляющий заголовок до 60 символов (выгода, цифра или интрига, без обмана);\n"
@@ -340,6 +340,77 @@ def ai_improve(fragment, model, url, log, chat=None):
             "caption": str(d.get("caption") or "").strip()[:100],
             "tags": " ".join("#" + str(t).lstrip("#") for t in tags if str(t).strip()),
             "voice": str(d.get("voice") or "").strip()}
+
+
+def _words_fit(words, text, a, b):
+    """Слова сегмента под новый текст субтитра.
+
+    Тайминги сохраняем, если слов столько же (whisper считал их точно),
+    иначе делим время сегмента пропорционально длине слов.
+    """
+    parts = [w for w in text.split() if w]
+    if not parts:
+        return []
+    if words and len(parts) == len(words):
+        return [[parts[k], words[k][1], words[k][2]] for k in range(len(parts))]
+    total = sum(len(w) for w in parts) or 1
+    span = max(b - a, 0.01)
+    out, t = [], a
+    for w in parts:
+        d = span * len(w) / total
+        out.append([w, t, t + d])
+        t += d
+    return out
+
+
+def ai_clean(segs, model, url, log, chat=None):
+    """ИИ почистит субтитры: убирает «эээ», слова-паразиты, повторы, опечатки.
+
+    segs — [(start, end, text, words)]. Тексты переписываются 1:1 (модель
+    возвращает массив строк той же длины), тайминги фраз не меняются, слова
+    перераспределяются внутри фразы. Окно ошибки не роняет остальные фразы.
+    """
+    if not segs:
+        return list(segs)
+    out, win = [], 15                       # фраз в одном запросе
+    nudge = ("\nВнимание: строки должны отличаться от исходных — убери «эээ», «ну», "
+             "«короче», повторы. Если вернёшь исходные строки, задание не выполнено.")
+    for i in range(0, len(segs), win):
+        part = segs[i:i + win]
+        numbered = "\n".join(f"{j + 1}. {s[2]}" for j, s in enumerate(part))
+        base = (f"Расшифровка речи вертикального ролика (фразы по порядку):\n{numbered}\n\n"
+                "Почисти каждую фразу: убери слова-паразиты («эээ», «эм», «типа», "
+                "«короче»), лишние повторы и опечатки, оставь только осмысленный текст. "
+                "Смысл и язык не меняй, ничего не добавляй от себя и не сокращай сильно.\n"
+                'Ответь JSON-массивом строк той же длины и в том же порядке: '
+                '{"lines":["...","..."]}')
+        nts = []
+        for attempt in (0, 1):              # бесплатная модель может вернуть строки как есть
+            arr = []
+            try:
+                log(f"ИИ чистит субтитры: фразы {i + 1}–{i + len(part)} из {len(segs)}…")
+                raw = chat(AI_SYSTEM, base + (nudge if attempt else "")) \
+                    if chat else ollama_chat(url, model, AI_SYSTEM, base + (nudge if attempt else ""))
+                d = parse_json(raw)
+                arr = d if isinstance(d, list) else (d.get("lines") or [])
+            except Exception as e:
+                log(f"Окне фраз {i + 1}–{i + len(part)} не удалось ({e}) — оставляю как есть.")
+            cand = [" ".join(str(arr[j]).replace("\r", " ").replace("\n", " ").split())
+                    if j < len(arr) and str(arr[j]).strip() else "" for j in range(len(part))]
+            changed = any(c and c != s[2] for c, s in zip(cand, part))
+            if changed or attempt:
+                nts = cand
+                break
+            nts = cand
+        for j, s in enumerate(part):
+            a, b = s[0], s[1]
+            t = s[2]
+            words = s[3] if len(s) > 3 else []
+            nt = nts[j] if j < len(nts) else ""
+            if not nt:
+                nt = t
+            out.append((a, b, nt, _words_fit(words, nt, a, b)))
+    return out
 
 
 def _duration(path):
@@ -480,11 +551,16 @@ def transcribe(path, model_name, log=print):
     log(f"Модель «{model_name}» на месте, распознаю речь…")
     model = WhisperModel(d, device="cpu", compute_type="int8")
     total = _duration(path)
-    segs, _ = model.transcribe(path, vad_filter=True, condition_on_previous_text=False)
+    # word_timestamps — тайминги по словам: из них редактор собирает
+    # покадровые субтитры (текущее слово подсвечивается)
+    segs, _ = model.transcribe(path, vad_filter=True, condition_on_previous_text=False,
+                               word_timestamps=True)
     out, last = [], time.time()
     for s in segs:
         if s.text.strip():
-            out.append((s.start, s.end, s.text.strip()))
+            words = [[w.word.strip(), round(float(w.start), 3), round(float(w.end), 3)]
+                     for w in (s.words or []) if w.word.strip()]
+            out.append((round(float(s.start), 3), round(float(s.end), 3), s.text.strip(), words))
         now = time.time()
         if total and now - last >= 2:
             last = now
@@ -502,7 +578,8 @@ def transcribe_cached(path, model_name, log=print):
         cf = os.path.join(TR_CACHE, key + ".json")
         if os.path.exists(cf):
             with open(cf, encoding="utf-8") as f:
-                segs = [tuple(x) for x in json.load(f)]
+                # старый кэш хранит тройки (без слов) — дополняем пустым списком
+                segs = [tuple(x) if len(x) >= 4 else (x[0], x[1], x[2], []) for x in json.load(f)]
             log(f"Расшифровка уже есть в кэше: {len(segs)} фраз — повторно не распознаю.")
             return segs
     except Exception:
@@ -521,7 +598,7 @@ def transcribe_cached(path, model_name, log=print):
 def make_clip(src, group, out, wd, idx):
     t0, t1 = group[0][0], group[-1][1]
     srt = f"c{idx}.srt"
-    write_srt(os.path.join(wd, srt), [(a - t0, b - t0, t) for a, b, t in group])
+    write_srt(os.path.join(wd, srt), [(a - t0, b - t0, t) for a, b, t, *_ in group])
     vf = (f"crop=min(iw\\,ih*9/16):ih,scale=1080:1920,setsar=1,"
           f"subtitles={srt}:force_style='{STYLE}'")
     run([FFMPEG, "-y", "-ss", f"{t0:.2f}", "-i", src, "-t", f"{t1 - t0:.2f}", "-vf", vf,
