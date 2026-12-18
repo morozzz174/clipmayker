@@ -19,7 +19,23 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDou
 
 import app as core
 
-CAP_STYLE = "FontName=Arial,FontSize=16,Bold=1,Outline=2,Alignment=8,MarginV=45"
+FONTS = ["Arial", "Arial Black", "Impact", "Verdana", "Trebuchet MS", "Segoe UI"]
+COLORS = {"Белый": "&H00FFFFFF", "Жёлтый": "&H0000FFFF", "Оранжевый": "&H0000A5FF",
+          "Голубой": "&H00FFFF00", "Зелёный": "&H0000FF00", "Розовый": "&H00FF00FF",
+          "Чёрный": "&H00000000"}
+CAP_FONT_SIZE = 14          # текст сверху — чуть меньше субтитров
+
+
+def cap_style(font="Arial", color="&H00FFFFFF"):
+    """Текст сверху: позиция задаётся тегом {\\an8} в тексте (см. render)."""
+    return (f"FontName={font},FontSize={CAP_FONT_SIZE},Bold=1,Outline=2,"
+            f"Alignment=2,MarginV=45,PrimaryColour={color},OutlineColour=&H00000000")
+
+
+def sub_style(font="Arial", color="&H00FFFFFF"):
+    """Субтитры: по центру снизу."""
+    return (f"FontName={font},FontSize=16,Bold=1,PrimaryColour={color},"
+            f"OutlineColour=&H00000000,Outline=2,Shadow=1,Alignment=2,MarginV=45")
 
 
 @dataclass
@@ -67,16 +83,23 @@ def has_audio(path):
         return True
 
 
-def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False):
-    """Собираем ролик 9:16 ровно с теми настройками, что видны в окне."""
+def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial", color="&H00FFFFFF"):
+    """Собираем ролик 9:16 ровно с теми настройками, что видны в окне.
+
+    font / color — шрифт и цвет текста (сверху и субтитры).
+    """
+    # ffmpeg запускается с cwd=wd (там лежат s.srt/cap.srt), поэтому пути к
+    # файлам обязаны быть полными — иначе относительный путь ломается.
+    src, out, wd = os.path.abspath(src), os.path.abspath(out), os.path.abspath(wd)
+    music = os.path.abspath(c.music) if c.music.strip() else ""
     dur = c.end - c.start
     ins = ["-ss", f"{c.start:.2f}", "-t", f"{dur:.2f}", "-i", src]
     aud, n = [], 1                      # (номер входа, громкость)
     src_audio = has_audio(src)
     if not c.mute and src_audio:
         aud.append((0, 1.0))
-    if c.music and os.path.isfile(c.music):
-        ins += ["-stream_loop", "-1", "-i", c.music]
+    if music and os.path.isfile(music):
+        ins += ["-stream_loop", "-1", "-i", music]
         aud.append((n, c.mvol))
         n += 1
     if c.voice.strip():
@@ -87,13 +110,16 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False):
         n += 1
     sub = [(max(a, c.start) - c.start, min(b, c.end) - c.start, t) for a, b, t in segs if b > c.start and a < c.end]
     core.write_srt(os.path.join(wd, "s.srt"), sub)
-    core.write_srt(os.path.join(wd, "cap.srt"), [(0, dur, c.caption)])
+    # {\an8} в тексте — надёжно ставит строку сверху по центру: в этом сборке
+    # ffmpeg force_style с Alignment=8/5 ведёт себя неправильно, а тег в
+    # диалоге перебивает стиль всегда.
+    core.write_srt(os.path.join(wd, "cap.srt"), [(0, dur, "{\\an8}" + c.caption)])
     W, H = int(1080 * scale) // 2 * 2, int(1920 * scale) // 2 * 2
     vf = f"crop=min(iw\\,ih*9/16):ih,scale={W}:{H},setsar=1"
     if c.subs and sub:
-        vf += f",subtitles=s.srt:force_style='{core.STYLE}'"
+        vf += f",subtitles=s.srt:force_style='{sub_style(font, color)}'"
     if c.caption.strip():
-        vf += f",subtitles=cap.srt:force_style='{CAP_STYLE}'"
+        vf += f",subtitles=cap.srt:force_style='{cap_style(font, color)}'"
     cmd = [core.FFMPEG, "-y", *ins, "-vf", vf]
     if not aud:
         cmd += ["-map", "0:v", "-an"]
@@ -251,6 +277,15 @@ class Main(QMainWindow):
         self.tags = QLineEdit()
         self.tags.setPlaceholderText("#хештег1 #хештег2 …")
         self.tags.setToolTip("Хештеги для описания при публикации — нажмите Ctrl+A, Ctrl+C, чтобы скопировать")
+        self.font = QComboBox()
+        self.font.addItems(FONTS)
+        self.font.setCurrentText(cfg.get("font_text", "Arial"))
+        self.font.setToolTip("Шрифт текста поверх видео и субтитров (несколько основных)")
+        self.color = QComboBox()
+        self.color.addItems(list(COLORS))
+        self.color.setCurrentText(cfg.get("text_color", "Белый"))
+        self.color.setToolTip("Цвет текста поверх видео и субтитров\n"
+                              "(чёрный и белый — с контурной обводкой, читаемо на любом фоне)")
         self.subs = QCheckBox("Субтитры из речи")
         self.subs.setToolTip("Красивые субтитры по словам речи поверх видео")
         self.voice = QPlainTextEdit()
@@ -302,7 +337,9 @@ class Main(QMainWindow):
         mid = box(QVBoxLayout, self.vw, self.slider, box(QHBoxLayout, b_play, b_s, b_e),
                   box(QHBoxLayout, QLabel("Начало"), self.sp_s, QLabel("Конец"), self.sp_e))
         right = box(QVBoxLayout, QLabel("Название"), self.ttl, QLabel("Текст сверху"), self.caption,
-                    QLabel("Хештеги (для описания)"), self.tags, self.subs,
+                    QLabel("Хештеги (для описания)"), self.tags,
+                    box(QHBoxLayout, QLabel("Шрифт"), self.font, QLabel("Цвет"), self.color),
+                    self.subs,
                     QLabel("Озвучка"), self.voice, self.vname, QLabel("Музыка и громкость"),
                     box(QHBoxLayout, self.music, b_music), self.mvol, self.mute,
                     b_improve, b_pv, b_save, b_all, self.status)
@@ -556,7 +593,8 @@ class Main(QMainWindow):
             self._ollama_model = self.model.text().strip() or self._ollama_model
         cfg = core.load_cfg()
         cfg.update(provider=prov, ollama_model=self._ollama_model, api_model=self._api_model,
-                   api_key=self.api_key.text().strip(), ai_enabled=self.ai.isChecked())
+                   api_key=self.api_key.text().strip(), ai_enabled=self.ai.isChecked(),
+                   font_text=self.font.currentText(), text_color=self.color.currentText())
         core.save_cfg(cfg)                     # ключ остаётся в %LOCALAPPDATA%, в git не попадает
         chat = self.ai_chat(cfg)
         self.set_busy(True)
@@ -652,7 +690,9 @@ class Main(QMainWindow):
         self.player.pause()
         self.set_busy(True)
         self.status.setText("Готовлю предпросмотр…")
-        self.bg(lambda: render(self.src, snap, self.segs, out, self.wd, vn, 0.5, True) or out, self.previewed)
+        self.bg(lambda: render(self.src, snap, self.segs, out, self.wd, vn, 0.5, True,
+                               self.font.currentText(), COLORS[self.color.currentText()]) or out,
+                self.previewed)
 
     def previewed(self, r, e):
         self.set_busy(False)
@@ -664,13 +704,14 @@ class Main(QMainWindow):
         self.status.setText("Предпросмотр готов.")
 
     def run_save(self, jobs):
-        vn = self.vname.currentText()
+        vn, font = self.vname.currentText(), self.font.currentText()
+        color = COLORS[self.color.currentText()]
         self.set_busy(True)
 
         def job():
             for k, (c, out) in enumerate(jobs, 1):
                 self.bus.msg.emit(f"Рендер {k}/{len(jobs)}…")
-                render(self.src, c, self.segs, out, self.wd, vn)
+                render(self.src, c, self.segs, out, self.wd, vn, font=font, color=color)
             return len(jobs)
         self.bg(job, self.saved)
 
