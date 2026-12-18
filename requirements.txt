@@ -3,3 +3,4 @@ av<19
 edge-tts>=7.0.0
 yt-dlp
 PySide6
+opencv-python

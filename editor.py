@@ -50,6 +50,7 @@ class Clip:
     mvol: float = 0.3
     mute: bool = False
     tags: str = ""
+    track: bool = True            # кадр сдвигается за героем (автокадр)
 
 
 def fmt(t):
@@ -81,6 +82,89 @@ def has_audio(path):
         return bool(out.strip())
     except Exception:
         return True
+
+
+_YUNET = os.path.join(core.MODEL_ROOT, "face_detection_yunet_2023mar.onnx")
+_YUNET_URLS = ("https://github.com/opencv/opencv_zoo/raw/main/models/"
+               "face_detection_yunet/face_detection_yunet_2023mar.onnx",
+               "https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/"
+               "face_detection_yunet/face_detection_yunet_2023mar.onnx")
+_track_cache = {}
+_model_tried = False
+
+
+def _ensure_face_model():
+    """Качает модель поиска лица (YuNet, ~230 КБ) при первом использовании."""
+    global _model_tried
+    if _model_tried or os.path.isfile(_YUNET):
+        _model_tried = True
+        return os.path.isfile(_YUNET)
+    _model_tried = True
+    import urllib.request
+    os.makedirs(os.path.dirname(_YUNET), exist_ok=True)
+    for url in _YUNET_URLS:
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r, open(_YUNET, "wb") as f:
+                f.write(r.read())
+            if os.path.getsize(_YUNET) > 100_000:
+                return True
+        except Exception:
+            pass
+    if os.path.exists(_YUNET):
+        os.remove(_YUNET)
+    return False
+
+
+def subject_offset(src, start, end, sample=0.5):
+    """Сдвиг кадра 9:16 за героем: возвращает x в пикселях исходника.
+
+    Ищем лицо в кадрах клипа (YuNet), берём медиану позиции крупнейшего лица
+    и сдвигаем обрезку так, чтобы герой попадал в центр. Лиц нет (пейзаж,
+    текст) или видео уже вертикальное — 0, обычный центр. Результат кэшируется
+    по файлу и границам клипа.
+    """
+    key = (os.path.abspath(src), round(start, 2), round(end, 2))
+    if key in _track_cache:
+        return _track_cache[key]
+    x = 0
+    try:
+        import cv2
+        cap = cv2.VideoCapture(src)
+        W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        crop_w = min(W, int(H * 9 / 16))
+        if W > crop_w and _ensure_face_model():      # только широкие видео
+            # порог 0.3: на части кадров лицо справа набирает лишь ~0.31,
+            # мусорные срабатывания уходят ниже 0.07
+            det = cv2.FaceDetectorYN.create(_YUNET, "", (320, 320), 0.3, 0.3, 5000)
+            sample = max(sample, (end - start) / 40)   # не больше ~40 кадров на клип
+            centers, t = [], start
+            while t < end:
+                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                h, w = frame.shape[:2]
+                if w > 480:                          # детекция на уменьшенном кадре
+                    frame = cv2.resize(frame, (480, int(h * 480 / w)))
+                sh, sw = frame.shape[:2]
+                det.setInputSize((sw, sh))
+                faces = det.detect(frame)[1]
+                if faces is not None and len(faces):
+                    f = max(faces, key=lambda r: r[2] * r[3])   # крупнейшее лицо
+                    centers.append((f[0] + f[2] / 2) / sw)
+                t += sample
+            cap.release()
+            if centers:
+                centers.sort()
+                x = int(round(centers[len(centers) // 2] * W - crop_w / 2))
+                x = max(0, min(x, W - crop_w))
+        else:
+            cap.release()
+    except Exception:
+        x = 0
+    _track_cache[key] = x
+    return x
 
 
 def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial", color="&H00FFFFFF"):
@@ -115,7 +199,9 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
     # диалоге перебивает стиль всегда.
     core.write_srt(os.path.join(wd, "cap.srt"), [(0, dur, "{\\an8}" + c.caption)])
     W, H = int(1080 * scale) // 2 * 2, int(1920 * scale) // 2 * 2
-    vf = f"crop=min(iw\\,ih*9/16):ih,scale={W}:{H},setsar=1"
+    # автокадр: x за героем; без него — классический центр (iw-ow)/2
+    x = subject_offset(src, c.start, c.end) if c.track else "(iw-ow)/2"
+    vf = f"crop=min(iw\\,ih*9/16):ih:x={x}:y=0,scale={W}:{H},setsar=1"
     if c.subs and sub:
         vf += f",subtitles=s.srt:force_style='{sub_style(font, color)}'"
     if c.caption.strip():
@@ -288,6 +374,10 @@ class Main(QMainWindow):
                               "(чёрный и белый — с контурной обводкой, читаемо на любом фоне)")
         self.subs = QCheckBox("Субтитры из речи")
         self.subs.setToolTip("Красивые субтитры по словам речи поверх видео")
+        self.track = QCheckBox("Следить за героем")
+        self.track.setToolTip("Кадр 9:16 сдвигается за лицом: если герой в широком видео\n"
+                              "стоит сбоку, ролик обрезается по нему, а не по центру.\n"
+                              "Если лиц нет — обычный центральный кадр.")
         self.voice = QPlainTextEdit()
         self.voice.setPlaceholderText("Текст озвучки (необязательно)")
         self.voice.setToolTip("Если заполнено — поверх видео озвучивается этот текст (ИИ может придумать\n"
@@ -323,7 +413,8 @@ class Main(QMainWindow):
 
         for sig in (self.ttl.textChanged, self.caption.textChanged, self.tags.textChanged,
                     self.voice.textChanged, self.music.textChanged,
-                    self.mvol.valueChanged, self.subs.toggled, self.mute.toggled):
+                    self.mvol.valueChanged, self.subs.toggled, self.mute.toggled,
+                    self.track.toggled):
             sig.connect(self.push)
         self.sp_s.valueChanged.connect(lambda _: self.span(False))
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
@@ -339,7 +430,7 @@ class Main(QMainWindow):
         right = box(QVBoxLayout, QLabel("Название"), self.ttl, QLabel("Текст сверху"), self.caption,
                     QLabel("Хештеги (для описания)"), self.tags,
                     box(QHBoxLayout, QLabel("Шрифт"), self.font, QLabel("Цвет"), self.color),
-                    self.subs,
+                    self.subs, self.track,
                     QLabel("Озвучка"), self.voice, self.vname, QLabel("Музыка и громкость"),
                     box(QHBoxLayout, self.music, b_music), self.mvol, self.mute,
                     b_improve, b_pv, b_save, b_all, self.status)
@@ -448,6 +539,7 @@ class Main(QMainWindow):
         self.caption.setText(c.caption)
         self.tags.setText(c.tags)
         self.subs.setChecked(c.subs)
+        self.track.setChecked(c.track)
         self.voice.setPlainText(c.voice)
         self.music.setText(c.music)
         self.mvol.setValue(int(c.mvol * 100))
@@ -463,7 +555,7 @@ class Main(QMainWindow):
         c.title, c.caption, c.subs = self.ttl.text(), self.caption.text(), self.subs.isChecked()
         c.voice, c.music = self.voice.toPlainText(), self.music.text().strip().strip('"')
         c.mvol, c.mute = self.mvol.value() / 100, self.mute.isChecked()
-        c.tags = self.tags.text()
+        c.tags, c.track = self.tags.text(), self.track.isChecked()
         self.lst.item(self.lst.currentRow()).setText(label(self.lst.currentRow(), c))
 
     def span(self, end):
