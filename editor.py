@@ -489,12 +489,93 @@ class TextDialog(QDialog):
         lay.addLayout(row)
 
 
+class CacheDialog(QDialog):
+    """Размеры кэшей и очистка временных файлов без удаления настроек и моделей."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Кэш и временные файлы")
+        self.resize(600, 360)
+        lay = QVBoxLayout(self)
+        self.text = QPlainTextEdit(self)
+        self.text.setReadOnly(True)
+        self.text.setStyleSheet("font-size:13px;")
+        lay.addWidget(self.text)
+        row1 = QHBoxLayout()
+        b_tmp = QPushButton("Очистить кэш расшифровок и озвучки")
+        b_tmp.setToolTip("Удалить сохранённые расшифровки и файлы озвучки. Видео, модели и настройки не тронутся.")
+        b_tmp.clicked.connect(self.clear_tmp)
+        b_dl = QPushButton("Удалить скачанные исходники…")
+        b_dl.setToolTip("Удалить исходные видео из папки загрузок. Их придётся скачать заново.")
+        b_dl.clicked.connect(self.clear_dl)
+        row1.addWidget(b_tmp)
+        row1.addWidget(b_dl)
+        lay.addLayout(row1)
+        row2 = QHBoxLayout()
+        b_data = QPushButton("Открыть папку данных")
+        b_data.clicked.connect(lambda: self._open(core.DATA_DIR))
+        b_models = QPushButton("Открыть папку моделей")
+        b_models.clicked.connect(lambda: self._open(core.MODEL_ROOT))
+        b_close = QPushButton("Закрыть")
+        b_close.clicked.connect(self.accept)
+        row2.addWidget(b_data)
+        row2.addWidget(b_models)
+        row2.addStretch(1)
+        row2.addWidget(b_close)
+        lay.addLayout(row2)
+        self.refresh()
+
+    def _open(self, path):
+        try:
+            os.makedirs(path, exist_ok=True)
+            os.startfile(path)
+        except Exception as ex:
+            QMessageBox.warning(self, "Папка", f"Не удалось открыть папку:\n{path}\n\n{ex}")
+
+    def refresh(self):
+        lines, total = [], 0
+        for e in core.cache_info():
+            total += e["size"]
+            lines.append(f"{e['title']}: {core.fmt_size(e['size'])} ({e['count']} файлов)\n  {e['path']}")
+        lines.append(f"Модели речи: {core.fmt_size(core.dir_size(core.MODEL_ROOT))}\n  {core.MODEL_ROOT}")
+        part_count = len(glob.glob(os.path.join(core.TR_CACHE, "*.part")))
+        if part_count:
+            lines.append(f"Недокачанных чекпоинтов распознавания: {part_count} — удаляются очисткой кэша расшифровок.")
+        lines.append(f"\nВсего кэшей и загрузок: {core.fmt_size(total)}")
+        lines.append("Модели речи автоматически не удаляются — если они больше не нужны, удалите ненужные папки вручную.")
+        self.text.setPlainText("\n".join(lines))
+
+    def _clear(self, keys, question):
+        if QMessageBox.question(self, "Очистка", question, QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) != QMessageBox.Yes:
+            return
+        removed = freed = 0
+        for key in keys:
+            n, b = core.clear_cache(key)
+            removed += n
+            freed += b
+        self.refresh()
+        QMessageBox.information(self, "Очистка", f"Удалено файлов: {removed}, освобождено: {core.fmt_size(freed)}.")
+
+    def clear_tmp(self):
+        self._clear(("transcripts", "tts"),
+                    "Очистить кэш расшифровок и озвучки?\nВидео, скачанные исходники, модели и настройки останутся.")
+
+    def clear_dl(self):
+        self._clear(("downloads",),
+                    "Удалить все скачанные исходники из папки загрузок?\nОни будут скачаны заново при следующем анализе ссылки.")
+
+
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Редактор роликов 9:16")
         self.resize(1400, 860)
         self.wd = tempfile.mkdtemp()
+        try:
+            core.cleanup_stale_temp()
+        except Exception:
+            pass
         self.src, self.segs, self.clips = "", [], []
         self.loading = self.busy = False
         self._stop = threading.Event()             # взводится кнопкой «Остановить»
@@ -530,6 +611,16 @@ class Main(QMainWindow):
         b_dl = QPushButton("📂 Папка загрузок")
         b_dl.setToolTip("Где лежат скачанные из интернета исходники:\n" + core.DL_DIR)
         b_dl.clicked.connect(self.open_downloads)
+        b_cookies = QPushButton("🍪 Обновить cookies")
+        b_cookies.setToolTip("Обновить cookies YouTube из браузера (Yandex/Chrome/Edge/Firefox).\n"
+                             "Перед нажатием закройте браузер — иначе он не даст прочитать базу cookies.")
+        b_cookies.clicked.connect(self.refresh_cookies)
+        b_check = QPushButton("🩺 Проверка")
+        b_check.setToolTip("Проверить окружение: ffmpeg, Deno, cookies, модель речи, Ollama, ключ API и место на диске.")
+        b_check.clicked.connect(self.check_env)
+        b_cache = QPushButton("🧹 Кэш")
+        b_cache.setToolTip("Размеры кэшей и скачанных исходников, очистка временных файлов.")
+        b_cache.clicked.connect(self.open_cache)
         self.b_find = QPushButton("Найти моменты")
         self.b_find.setToolTip("Распознать речь и подобрать лучшие моменты.\n"
                                "С включённым «ИИ-подбор» нейросеть сама выберет сильные фрагменты, "
@@ -553,14 +644,18 @@ class Main(QMainWindow):
                            "Состояние галочки запоминается между запусками.")
         self.ai_prov = QComboBox()
         self.ai_prov.addItems([core.PROV_OLLAMA, core.PROV_API])
+        rec_ollama = core.default_ollama_model()
         self.ai_prov.setToolTip("Где считать:\n"
                                 "· Ollama — локально и бесплатно (нужна установленная Ollama + модель);\n"
-                                "· API — быстро через интернет (нужен бесплатный ключ OpenRouter).")
+                                "· API — быстро через интернет (нужен бесплатный ключ OpenRouter).\n"
+                                f"На этом ПК рекомендуется: API или лёгкая модель Ollama «{rec_ollama}».")
         self._shown_prov = cfg.get("provider", core.PROV_OLLAMA)
         if self._shown_prov not in (core.PROV_OLLAMA, core.PROV_API):
             self._shown_prov = core.PROV_OLLAMA
         self.ai_prov.setCurrentText(self._shown_prov)
-        self._ollama_model = cfg.get("ollama_model", "qwen3:8b")
+        self._ollama_model = cfg.get("ollama_model") or rec_ollama
+        if self._ollama_model == "qwen3:8b" and rec_ollama != "qwen3:8b":
+            self._ollama_model = rec_ollama
         self._api_model = cfg.get("api_model", core.API_DEFAULT_MODEL)
         self.model = QLineEdit(self._api_model if self._shown_prov == core.PROV_API else self._ollama_model)
         self.model.setToolTip("Модель ИИ для подбора моментов")
@@ -573,8 +668,23 @@ class Main(QMainWindow):
         self.ai_prov.currentTextChanged.connect(self.on_prov)
         self.wmodel = QComboBox()
         self.wmodel.addItems(["tiny", "base", "small", "medium"])
-        self.wmodel.setCurrentText("small")
-        self.wmodel.setToolTip("Модель распознавания речи (чем больше, тем точнее и медленнее)")
+        rec = core.default_speech_model()
+        self.wmodel.setCurrentText(rec)
+        saved_wmodel = cfg.get("speech_model")
+        if saved_wmodel and self.wmodel.findText(saved_wmodel) >= 0:
+            self.wmodel.setCurrentText(saved_wmodel)
+        ram = core.total_ram_gb()
+        ram_txt = f" (ОЗУ {ram:.1f} ГБ)" if ram else ""
+        self.wmodel.setToolTip("Модель распознавания речи (чем больше, тем точнее и медленнее)."
+                               f"\nНа этом ПК{ram_txt} рекомендуется: {rec}.")
+        self.yt_mode = QComboBox()
+        self.yt_mode.addItems(["авто: напрямую → прокси", "напрямую", "через прокси"])
+        yt_mode = cfg.get("yt_mode", "auto")
+        self.yt_mode.setCurrentIndex({"auto": 0, "direct": 1, "proxy": 2}.get(yt_mode, 0))
+        self.yt_mode.setToolTip("Как скачивать YouTube:\n"
+                                "· авто — сначала напрямую, при 403/бот-проверке через системный прокси;\n"
+                                "· напрямую — без прокси;\n"
+                                "· через прокси — использовать системный прокси Windows.")
         self.lst = QListWidget()
         self.lst.setToolTip("Найденные клипы. Выберите клип — его настройки появятся справа")
         self.lst.currentRowChanged.connect(self.select)
@@ -698,6 +808,8 @@ class Main(QMainWindow):
             sig.connect(lambda *_: self.update_overlay(self.player.position()))
 
         left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, b_dl),
+                   box(QHBoxLayout, b_cookies, b_check),
+                   box(QHBoxLayout, b_cache, QLabel("YouTube:"), self.yt_mode),
                    box(QHBoxLayout, self.b_find, self.b_stop), self.stage,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
@@ -725,6 +837,55 @@ class Main(QMainWindow):
             self.status.setText("Не найден ffmpeg: winget install Gyan.FFmpeg (потом перезапустите).")
 
     # --- вспомогательное ---
+    def yt_mode_key(self):
+        return ("auto", "direct", "proxy")[max(0, self.yt_mode.currentIndex())]
+
+    def check_env(self):
+        if self.busy:
+            self.status.setText("Дождитесь окончания текущей операции.")
+            return
+        prov = self.ai_prov.currentText()
+        cur = self.model.text().strip()
+        api_model = cur if prov == core.PROV_API else self._api_model
+        ollama_model = cur if prov == core.PROV_OLLAMA else self._ollama_model
+        args = (prov, api_model, ollama_model, self.wmodel.currentText(), self.yt_mode_key())
+        self.status.setText("Проверяю окружение…")
+        self.bg(lambda: core.check_environment(*args), self._check_done)
+
+    def _check_done(self, report, err):
+        if err is not None:
+            QMessageBox.warning(self, "Проверка окружения", f"Не удалось выполнить проверку: {err}")
+            self.status.setText("Проверка окружения не удалась.")
+            return
+        self.status.setText("Проверка окружения завершена.")
+        TextDialog("Проверка окружения", str(report), self).exec()
+
+    def open_cache(self):
+        if self.busy:
+            self.status.setText("Дождитесь окончания текущей операции.")
+            return
+        CacheDialog(self).exec()
+
+    def refresh_cookies(self):
+        if self.busy:
+            self.status.setText("Дождитесь окончания текущей операции.")
+            return
+        ans = QMessageBox.question(
+            self, "Обновить cookies",
+            "Закройте браузер (Yandex Browser, Chrome, Edge или Firefox) и нажмите «Да».\n"
+            "Будут прочитаны cookies для YouTube и сохранены в папку ClipMaker.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if ans != QMessageBox.Yes:
+            return
+        self.bus.msg.emit("Читаю cookies из браузера…")
+        self.bg(lambda: core.refresh_cookies(self.bus.msg.emit), self._cookies_done)
+
+    def _cookies_done(self, res, err):
+        if err is not None:
+            self.status.setText(f"Cookies не обновлены: {err}")
+        else:
+            self.status.setText(f"Cookies обновлены: {res} шт.")
+
     def bg(self, fn, cb):
         def job():
             try:
@@ -974,7 +1135,6 @@ class Main(QMainWindow):
         kind, data = core.detect(s)
         if kind == "url":
             self._need_dl = True
-            from yt_dlp import YoutubeDL
             self.bus.msg.emit("Скачиваю видео…")
             os.makedirs(core.DL_DIR, exist_ok=True)
             stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -983,8 +1143,7 @@ class Main(QMainWindow):
                                   "outtmpl": prefix + "%(title).60B.%(ext)s", "merge_output_format": "mp4",
                                   "progress_hooks": [self._dl_hook(self.bus, self._stop)]})
             try:
-                with YoutubeDL(opts) as y:
-                    y.download([data])
+                core.yt_download(data, opts, self.bus.msg.emit, self.yt_mode_key(), self._stop)
             except Exception as ex:
                 # остановка кнопкой приходит как DownloadCancelled — файл недокачан
                 if self._stop.is_set() or type(ex).__name__ == "DownloadCancelled":
@@ -1002,8 +1161,17 @@ class Main(QMainWindow):
             raise RuntimeError("Нужна ссылка на видео или путь к видеофайлу.")
         self._check_stop()
         self.bus.stage.emit(1)
-        self.bus.msg.emit("Распознаю речь (при первом запуске модель скачивается ~480 МБ)…")
-        segs = core.transcribe_cached(data, self.wmodel.currentText(), self.bus.msg.emit)
+        model_name = self.wmodel.currentText()
+        ram = core.total_ram_gb()
+        warn = ""
+        if 0 < ram <= 4.5 and model_name in ("small", "medium"):
+            warn = f" — {model_name} на этом ПК может идти очень долго, быстрее base/tiny"
+        self.bus.msg.emit(f"Распознаю речь{warn} (модель скачается при необходимости)…")
+        try:
+            segs = core.transcribe_cached(data, model_name, self.bus.msg.emit, stop_event=self._stop)
+        except Exception:
+            self._check_stop()
+            raise
         self._check_stop()
         if not segs:
             self.bus.stage.emit(3)
@@ -1039,7 +1207,9 @@ class Main(QMainWindow):
         cfg = core.load_cfg()
         cfg.update(provider=prov, ollama_model=self._ollama_model, api_model=self._api_model,
                    api_key=self.api_key.text().strip(), ai_enabled=self.ai.isChecked(),
-                   font_text=self.font.currentText(), text_color=self.color.currentText())
+                   speech_model=self.wmodel.currentText(),
+                   font_text=self.font.currentText(), text_color=self.color.currentText(),
+                   yt_mode=self.yt_mode_key())
         core.save_cfg(cfg)                     # ключ остаётся в %LOCALAPPDATA%, в git не попадает
         chat = self.ai_chat(cfg)
         self._stop.clear()

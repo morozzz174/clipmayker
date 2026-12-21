@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 import tkinter as tk
 from tkinter import filedialog, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -47,6 +48,9 @@ MODEL_ROOT = os.path.join(DATA_DIR, "models")
 TR_CACHE = os.path.join(DATA_DIR, "transcripts")
 TTS_CACHE = os.path.join(DATA_DIR, "tts")
 DL_DIR = os.path.join(DATA_DIR, "downloads")      # скачанные из интернета исходники
+YT_COOKIES = os.path.join(DATA_DIR, "cookies.txt")
+DENO_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "Deno")
+DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
 # старое место (модели, скачанные до этого изменения) — переиспользуем, чтобы не качать заново
 MODEL_CANDIDATES = [MODEL_ROOT, os.path.join(APP_DIR, "data", "models")]
 
@@ -73,22 +77,346 @@ def tool(name):
 
 
 FFMPEG, FFPROBE = tool("ffmpeg"), tool("ffprobe")
+if FFMPEG:
+    _ffdir = os.path.dirname(FFMPEG)
+    if _ffdir and _ffdir.lower() not in os.environ.get("PATH", "").lower():
+        os.environ["PATH"] = _ffdir + os.pathsep + os.environ.get("PATH", "")
+
+
+def total_ram_gb():
+    try:
+        import ctypes
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        st = _MemoryStatusEx()
+        st.dwLength = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return st.ullTotalPhys / (1024 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+
+def default_speech_model():
+    ram = total_ram_gb()
+    if 0 < ram <= 4.5:
+        return "base"
+    return "small"
+
+
+def default_ollama_model():
+    ram = total_ram_gb()
+    if 0 < ram <= 4.5:
+        return "qwen3:0.6b"
+    if 0 < ram <= 8.5:
+        return "qwen3:4b"
+    return "qwen3:8b"
+
+
+def fmt_size(n):
+    n = float(n or 0)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024 or unit == "ГБ":
+            return f"{n:.0f} {unit}" if unit == "Б" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} ГБ"
+
+
+def dir_size(path):
+    total = 0
+    if not path or not os.path.isdir(path):
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def _file_count(path):
+    if not path or not os.path.isdir(path):
+        return 0
+    return sum(len(files) for _root, _dirs, files in os.walk(path))
+
+
+def cache_info():
+    """Размеры кэшей и скачанных исходников для экрана управления кэшем."""
+    items = [("transcripts", "Кэш расшифровок", TR_CACHE),
+             ("tts", "Кэш озвучки", TTS_CACHE),
+             ("downloads", "Скачанные исходники", DL_DIR)]
+    return [{"key": k, "title": title, "path": path,
+             "size": dir_size(path), "count": _file_count(path)} for k, title, path in items]
+
+
+def cleanup_stale_temp(max_age_hours=12):
+    """Удалить старые недокачанные .part/.ytdl/.tmp из кэша и загрузок при запуске."""
+    removed = freed = 0
+    cutoff = time.time() - max_age_hours * 3600
+    for folder in (DL_DIR, TR_CACHE):
+        if not os.path.isdir(folder):
+            continue
+        for name in os.listdir(folder):
+            if not name.lower().endswith((".part", ".ytdl", ".tmp")):
+                continue
+            p = os.path.join(folder, name)
+            try:
+                if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                    size = os.path.getsize(p)
+                    os.remove(p)
+                    removed += 1
+                    freed += size
+            except OSError:
+                pass
+    return removed, freed
+
+
+def clear_cache(kind):
+    """Очистить один из кэшей: transcripts / tts / downloads. Возвращает (файлов, байт)."""
+    paths = {"transcripts": [TR_CACHE], "tts": [TTS_CACHE], "downloads": [DL_DIR]}.get(kind, [])
+    removed = freed = 0
+    for base in paths:
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base, topdown=False):
+            for name in files:
+                p = os.path.join(root, name)
+                try:
+                    size = os.path.getsize(p)
+                    os.remove(p)
+                    removed += 1
+                    freed += size
+                except OSError:
+                    pass
+            for name in dirs:
+                try:
+                    os.rmdir(os.path.join(root, name))
+                except OSError:
+                    pass
+    return removed, freed
 
 
 def ydl_opts(base=None):
     """Настройки yt-dlp: cookies браузера, JS-рантайм (Deno) и локальный ffmpeg."""
     opts = dict(base or {})
     opts.setdefault("proxy", "")
-    cookie = os.path.join(DATA_DIR, "cookies.txt")
-    if os.path.isfile(cookie):
-        opts.setdefault("cookiefile", cookie)
-    deno = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "Deno")
-    if os.path.isfile(os.path.join(deno, "deno.exe")):
-        opts.setdefault("js_runtimes", {"deno": {"path": deno}})
+    if os.path.isfile(YT_COOKIES):
+        opts.setdefault("cookiefile", YT_COOKIES)
+    deno = os.path.join(DENO_DIR, "deno.exe")
+    if os.path.isfile(deno):
+        opts.setdefault("js_runtimes", {"deno": {"path": DENO_DIR}})
     opts.setdefault("remote_components", ["ejs:github"])
     if FFMPEG:
         opts.setdefault("ffmpeg_location", FFMPEG)
     return opts
+
+
+def _url_download(url, dest, log=print):
+    last = None
+    headers = {"User-Agent": "ClipMaker/1.0"}
+    for direct in (True, False):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if direct else urllib.request.build_opener()
+        try:
+            with opener.open(urllib.request.Request(url, headers=headers), timeout=120) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            return
+        except Exception as ex:
+            last = ex
+    raise RuntimeError(f"Не удалось скачать {url}: {last}")
+
+
+def find_deno():
+    for p in (os.path.join(DENO_DIR, "deno.exe"), shutil.which("deno")):
+        if p and os.path.isfile(p):
+            return p
+    return ""
+
+
+def ensure_deno(log=print):
+    p = find_deno()
+    if p:
+        return p
+    log("Deno не найден — скачиваю JS-рантайм (~45 МБ)…")
+    os.makedirs(DENO_DIR, exist_ok=True)
+    zp = os.path.join(DENO_DIR, "deno.zip")
+    _url_download(DENO_URL, zp, log)
+    with zipfile.ZipFile(zp) as z:
+        z.extractall(DENO_DIR)
+    try:
+        os.remove(zp)
+    except OSError:
+        pass
+    p = find_deno()
+    if not p:
+        raise RuntimeError("Deno скачан, но deno.exe не найден.")
+    log("Deno установлен.")
+    return p
+
+
+def refresh_cookies(log=print):
+    """Читает cookies из установленного браузера (браузер должен быть закрыт)."""
+    from yt_dlp import YoutubeDL
+    local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    candidates = [
+        ("chromium", os.path.join(local, "Yandex", "YandexBrowser", "User Data", "Default"), "Yandex Browser"),
+        ("chromium", os.path.join(local, "Google", "Chrome", "User Data", "Default"), "Chrome"),
+        ("chromium", os.path.join(local, "Microsoft", "Edge", "User Data", "Default"), "Edge"),
+        ("firefox", None, "Firefox"),
+    ]
+    errors = []
+    for browser, profile, label in candidates:
+        if profile and not os.path.isdir(profile):
+            continue
+        try:
+            with YoutubeDL({"quiet": True, "cookiesfrombrowser": (browser, profile, None, None)}) as y:
+                jar = y.cookiejar
+            cookies = list(jar)
+            yt_count = sum(1 for c in cookies if "youtube" in (c.domain or "") or "google" in (c.domain or ""))
+            auth = sum(1 for c in cookies if c.name in ("SID", "__Secure-1PSID", "__Secure-3PSID",
+                                                        "__Secure-3PSIDTS", "SAPISID")
+                       and ("youtube" in (c.domain or "") or "google" in (c.domain or "")))
+            if auth < 1:
+                raise RuntimeError("в браузере нет входа в Google/YouTube")
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = YT_COOKIES + ".tmp"
+            jar.save(tmp, ignore_discard=True, ignore_expires=True)
+            os.replace(tmp, YT_COOKIES)
+            log(f"Cookies обновлены из {label}: {len(cookies)} шт. (YouTube/Google: {yt_count})")
+            return len(cookies)
+        except Exception as ex:
+            errors.append(f"{label}: {ex}")
+    raise RuntimeError("Закройте браузер и повторите. " + " | ".join(errors)[:500])
+
+
+def _version_key(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v)))
+
+
+def maybe_update_ytdlp(log=print):
+    if getattr(sys, "frozen", False) or "yt_dlp" in sys.modules:
+        return
+    try:
+        from importlib.metadata import version as pkg_version
+        cur = pkg_version("yt-dlp")
+    except Exception:
+        return
+    state_file = os.path.join(DATA_DIR, "ytdlp_update.json")
+    try:
+        with open(state_file, encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+    if time.time() - float(state.get("checked", 0)) < 86400:
+        return
+    last = None
+    for direct in (True, False):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if direct else urllib.request.build_opener()
+        try:
+            req = urllib.request.Request("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+                                         headers={"User-Agent": "ClipMaker/1.0",
+                                                  "Accept": "application/vnd.github+json"})
+            with opener.open(req, timeout=10) as r:
+                info = json.load(r)
+            last = None
+            break
+        except Exception as ex:
+            last = ex
+            info = None
+    if info is None:
+        return last
+    latest = str(info.get("tag_name", "")).lstrip("v") or cur
+    state = {"checked": time.time(), "latest": latest}
+    if _version_key(latest) > _version_key(cur):
+        wheel = next((a for a in info.get("assets", [])
+                      if a.get("name", "").startswith("yt_dlp-") and a.get("name", "").endswith("-py3-none-any.whl")), None)
+        if wheel:
+            log(f"Обновляю yt-dlp: {cur} → {latest}…")
+            dest = os.path.join(tempfile.gettempdir(), wheel["name"])
+            try:
+                _url_download(wheel["browser_download_url"], dest, log)
+                p = subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps",
+                                    "--force-reinstall", "--disable-pip-version-check", "-q", dest],
+                                   capture_output=True, text=True, timeout=180, creationflags=NOWIN)
+                if p.returncode:
+                    raise RuntimeError((p.stderr or p.stdout)[-300:])
+                log(f"yt-dlp обновлён до {latest}.")
+            except Exception as ex:
+                log(f"yt-dlp не обновился ({str(ex)[:200]}), использую установленную версию.")
+                state["latest"] = cur
+            finally:
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        _save_json(state_file, state)
+    except OSError:
+        pass
+    return None
+
+
+def yt_download(url, opts, log=print, mode="auto", stop_event=None):
+    try:
+        maybe_update_ytdlp(log)
+    except Exception:
+        pass
+    from yt_dlp import YoutubeDL
+    try:
+        deno = ensure_deno(log)
+    except Exception as ex:
+        deno = find_deno()
+        log(f"Deno недоступен ({ex}) — пробую без него.")
+    base = dict(opts or {})
+    if deno:
+        base.setdefault("js_runtimes", {"deno": {"path": os.path.dirname(deno)}})
+    base.setdefault("remote_components", ["ejs:github"])
+    if FFMPEG:
+        base.setdefault("ffmpeg_location", FFMPEG)
+    if not os.path.isfile(YT_COOKIES):
+        try:
+            refresh_cookies(log)
+        except Exception as ex:
+            log(f"Cookies не обновлены: {ex}")
+    if os.path.isfile(YT_COOKIES):
+        base.setdefault("cookiefile", YT_COOKIES)
+    if mode == "direct":
+        modes = [("напрямую", "")]
+    elif mode == "proxy":
+        modes = [("через системный прокси", None)]
+    else:
+        modes = [("напрямую", ""), ("через системный прокси", None)]
+    for i, (label, proxy) in enumerate(modes):
+        o = dict(base)
+        if proxy is None:
+            o.pop("proxy", None)
+        else:
+            o["proxy"] = proxy
+        try:
+            log(f"YouTube: пробую {label}…")
+            with YoutubeDL(o) as y:
+                y.download([url])
+            return
+        except Exception as ex:
+            if type(ex).__name__ == "DownloadCancelled" or (stop_event and stop_event.is_set()):
+                raise
+            msg = str(ex)
+            why = " (403/бот-проверка)" if any(k in msg.lower() for k in ("403", "forbidden", "sign in to confirm", "not a bot", "login_required")) else ""
+            if i + 1 < len(modes):
+                log(f"YouTube: не вышло{why} — пробую {modes[i + 1][0]}…")
+            else:
+                raise RuntimeError(f"YouTube: ошибка скачивания{why}: {msg[:400]}") from ex
 
 
 def run(cmd, cwd=None):
@@ -181,23 +509,331 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 PROV_OLLAMA, PROV_API = "Ollama (локально)", "API (OpenRouter)"
 API_DEFAULT_MODEL = "openrouter/free"     # маршрутизатор: сам выбирает бесплатную модель
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
+API_CRED_TARGET = "ClipMaker:OpenRouter"
+
+
+def _cred_types():
+    import ctypes
+    from ctypes import wintypes
+    class CREDENTIALW(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("Type", wintypes.DWORD),
+            ("TargetName", wintypes.LPWSTR),
+            ("Comment", wintypes.LPWSTR),
+            ("LastWritten", wintypes.FILETIME),
+            ("CredentialBlobSize", wintypes.DWORD),
+            ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+            ("Persist", wintypes.DWORD),
+            ("AttributeCount", wintypes.DWORD),
+            ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wintypes.LPWSTR),
+            ("UserName", wintypes.LPWSTR),
+        ]
+    return ctypes, CREDENTIALW
+
+
+def save_api_key(key):
+    key = (key or "").strip()
+    if not key:
+        return delete_api_key()
+    try:
+        ctypes, CREDENTIALW = _cred_types()
+        blob = ctypes.create_unicode_buffer(key)
+        cred = CREDENTIALW()
+        cred.Type = 1
+        cred.TargetName = API_CRED_TARGET
+        cred.Comment = "ClipMaker OpenRouter API key"
+        cred.CredentialBlobSize = ctypes.sizeof(blob) - ctypes.sizeof(ctypes.c_wchar)
+        cred.CredentialBlob = ctypes.cast(blob, ctypes.POINTER(ctypes.c_ubyte))
+        cred.Persist = 2
+        cred.UserName = "OpenRouter"
+        return bool(ctypes.windll.advapi32.CredWriteW(ctypes.byref(cred), 0))
+    except Exception:
+        return False
+
+
+def load_api_key():
+    try:
+        ctypes, CREDENTIALW = _cred_types()
+        pcred = ctypes.POINTER(CREDENTIALW)()
+        if not ctypes.windll.advapi32.CredReadW(API_CRED_TARGET, 1, 0, ctypes.byref(pcred)):
+            return ""
+        try:
+            size = int(pcred.contents.CredentialBlobSize)
+            raw = ctypes.string_at(pcred.contents.CredentialBlob, size)
+            return raw.decode("utf-16-le").rstrip("\x00").strip()
+        finally:
+            ctypes.windll.advapi32.CredFree(pcred)
+    except Exception:
+        return ""
+
+
+def delete_api_key():
+    try:
+        ctypes, _ = _cred_types()
+        ok = ctypes.windll.advapi32.CredDeleteW(API_CRED_TARGET, 1, 0)
+        return bool(ok)
+    except Exception:
+        return False
+
+
+def _write_cfg_file(cfg):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, CONFIG_PATH)
 
 
 def load_cfg():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
-            return json.load(f)
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
     except Exception:
-        return {}
+        cfg = {}
+    plain = str(cfg.get("api_key", "") or "").strip()
+    stored = load_api_key()
+    if plain:
+        if stored != plain:
+            save_api_key(plain)
+        stored = load_api_key() or plain
+        if load_api_key() == plain:
+            cfg.pop("api_key", None)
+            try:
+                _write_cfg_file(cfg)
+            except Exception:
+                pass
+    cfg["api_key"] = stored
+    return cfg
 
 
 def save_cfg(cfg):
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=1)
+        data = dict(cfg or {})
+        has_key = "api_key" in data
+        key = str(data.pop("api_key", "") or "").strip()
+        if has_key:
+            if key:
+                save_api_key(key)
+            else:
+                delete_api_key()
+        _write_cfg_file(data)
     except Exception:
         pass
+
+
+def check_environment(provider="", api_model="", ollama_model="", speech_model="", yt_mode="auto"):
+    """Проверка окружения для кнопки «Проверка»: что готово, что мешает и что сделать."""
+    cfg = load_cfg()
+    prov = provider or cfg.get("provider", PROV_OLLAMA)
+    api_model = (api_model or cfg.get("api_model") or API_DEFAULT_MODEL).strip()
+    ollama_model = (ollama_model or cfg.get("ollama_model") or default_ollama_model()).strip()
+    speech_model = (speech_model or cfg.get("speech_model") or default_speech_model()).strip()
+    ram = total_ram_gb()
+    rec_ollama = default_ollama_model()
+    lines, errors, warns = [], 0, 0
+
+    def ok(msg):
+        lines.append("✓ " + msg)
+
+    def warn(msg):
+        nonlocal warns
+        warns += 1
+        lines.append("! " + msg)
+
+    def err(msg):
+        nonlocal errors
+        errors += 1
+        lines.append("✗ " + msg)
+
+    def note(msg):
+        lines.append("  " + msg)
+
+    ram_txt = f"ОЗУ {ram:.1f} ГБ" if ram else "ОЗУ неизвестно"
+    lines.append(f"Система: Windows, Python {sys.version.split()[0]}, {ram_txt}")
+
+    try:
+        free_gb = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + os.sep).free / (1024 ** 3)
+        if free_gb < 1.5:
+            warn(f"Свободно на диске {free_gb:.1f} ГБ — мало для скачивания и моделей (нужно хотя бы 3 ГБ).")
+        elif free_gb < 3:
+            warn(f"Свободно на диске {free_gb:.1f} ГБ — для моделей и клипов желательно ≥3 ГБ.")
+        else:
+            ok(f"Свободно на диске: {free_gb:.1f} ГБ")
+    except Exception as ex:
+        warn(f"Не удалось проверить свободное место: {ex}")
+
+    try:
+        from importlib.metadata import version as pkg_version
+    except Exception:
+        pkg_version = None
+    for title, pkg in (("PySide6", "PySide6"), ("faster-whisper", "faster-whisper"),
+                       ("edge-tts", "edge-tts")):
+        try:
+            ver = pkg_version(pkg) if pkg_version else "?"
+            if not ver or ver == "?":
+                raise RuntimeError("версия не определена")
+            ok(f"{title} {ver}")
+        except Exception:
+            err(f"{title} не установлен (pip install {pkg})")
+
+    for name, path in (("ffmpeg", FFMPEG), ("ffprobe", FFPROBE)):
+        if not path or not os.path.isfile(path):
+            err(f"{name} не найден — установите: winget install Gyan.FFmpeg, затем перезапустите ClipMaker.")
+            continue
+        try:
+            r = subprocess.run([path, "-version"], capture_output=True, text=True, errors="replace",
+                               timeout=10, creationflags=NOWIN)
+            first = ((r.stdout or r.stderr or "").strip().splitlines() or [""])[0]
+            if r.returncode == 0:
+                ok(f"{name}: {first[:100]}")
+            else:
+                err(f"{name} не запускается (код {r.returncode}).")
+        except Exception as ex:
+            err(f"{name} не запускается: {ex}")
+
+    deno = find_deno()
+    if deno:
+        try:
+            r = subprocess.run([deno, "--version"], capture_output=True, text=True, errors="replace",
+                               timeout=10, creationflags=NOWIN)
+            first = ((r.stdout or r.stderr or "").strip().splitlines() or [""])[0]
+            if r.returncode == 0:
+                ok(f"Deno: {first[:80]}")
+            else:
+                warn("Deno найден, но не запускается — YouTube может не расшифровать JS.")
+        except Exception as ex:
+            warn(f"Deno найден, но не запускается: {ex}")
+    else:
+        warn("Deno не найден — он скачается автоматически при первом скачивании YouTube (нужен для JS-расшифровки).")
+
+    if os.path.isfile(YT_COOKIES):
+        try:
+            import http.cookiejar
+            jar = http.cookiejar.MozillaCookieJar(YT_COOKIES)
+            jar.load(ignore_discard=True, ignore_expires=True)
+            cookies = list(jar)
+            yt_cookies = [c for c in cookies if "youtube" in (c.domain or "") or "google" in (c.domain or "")]
+            auth_names = {"SID", "__Secure-1PSID", "__Secure-3PSID", "__Secure-3PSIDTS",
+                          "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "LOGIN_INFO"}
+            auth = [c for c in yt_cookies if c.name in auth_names]
+            when = time.strftime("%d.%m %H:%M", time.localtime(os.path.getmtime(YT_COOKIES)))
+            if auth:
+                ok(f"cookies.txt: {len(cookies)} шт., вход Google/YouTube найден ({len(yt_cookies)} шт. для YouTube/Google), обновлён {when}")
+            else:
+                warn(f"cookies.txt есть ({len(cookies)} шт.), но входа Google/YouTube не видно — нажмите «Обновить cookies» при закрытом браузере.")
+        except Exception as ex:
+            warn(f"Не удалось прочитать cookies.txt ({str(ex)[:120]}) — нажмите «Обновить cookies».")
+    else:
+        warn("cookies.txt нет — для YouTube нажмите «Обновить cookies» (браузер перед этим закройте).")
+
+    model_dir, model_size = "", 0
+    for cand in MODEL_CANDIDATES:
+        d = os.path.join(cand, speech_model)
+        if _model_complete(d):
+            model_dir, model_size = d, dir_size(d)
+            break
+    if model_dir:
+        ok(f"Модель речи «{speech_model}» готова ({fmt_size(model_size)})")
+    else:
+        sizes = {"tiny": "~75 МБ", "base": "~145 МБ", "small": "~470 МБ", "medium": "~1.5 ГБ"}
+        need = sizes.get(speech_model, "")
+        warn(f"Модель речи «{speech_model}» ещё не скачана{f' ({need})' if need else ''} — скачается при первом распознавании.")
+    if ram and ram <= 4.5 and speech_model in ("small", "medium"):
+        warn(f"«{speech_model}» на {ram:.1f} ГБ ОЗУ может распознавать очень долго — быстрее «base» или «tiny».")
+
+    tags = None
+    ollama_error = ""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://localhost:11434/api/tags", timeout=2.5) as r:
+            data = json.load(r)
+        tags = sorted({str(m.get("name") or "").strip() for m in (data.get("models") or [])
+                       if str(m.get("name") or "").strip()})
+    except Exception as ex:
+        ollama_error = str(ex)[:100]
+
+    def installed(name):
+        return tags is not None and (name in tags or f"{name}:latest" in tags)
+
+    if prov == PROV_OLLAMA:
+        if tags is None:
+            err(f"Ollama не запущена или недоступна на localhost:11434 ({ollama_error}) — локальный ИИ сейчас не сработает. Запустите Ollama или переключитесь на API.")
+        else:
+            if tags:
+                ok(f"Ollama запущена, моделей: {len(tags)}")
+                note("установлены: " + ", ".join(tags[:6]) + ("…" if len(tags) > 6 else ""))
+            else:
+                warn("Ollama запущена, но моделей нет — скачайте лёгкую модель или переключитесь на API.")
+            if installed(ollama_model):
+                ok(f"Модель Ollama «{ollama_model}» установлена")
+            elif tags:
+                warn(f"Модель Ollama «{ollama_model}» не установлена — выполните «ollama pull {ollama_model}» или переключитесь на API.")
+        heavy = bool(re.search(r"(?:^|[:_-])(4b|7b|8b|9b|12b|14b|27b|30b|32b|70b)(?:$|[^0-9])", ollama_model.lower()))
+        if ram and ram <= 4.5:
+            if heavy:
+                warn(f"Модель «{ollama_model}» слишком тяжёлая для {ram:.1f} ГБ ОЗУ. Рекомендуется API (OpenRouter) или лёгкая «{rec_ollama}».")
+            else:
+                warn(f"На этом ПК {ram:.1f} ГБ ОЗУ: локальный ИИ может работать медленно. Если что — API (OpenRouter) или модель «{rec_ollama}».")
+    else:
+        if tags is None:
+            note("Ollama не запущена — не критично, выбран API (OpenRouter).")
+        else:
+            ok(f"Ollama запущена, моделей: {len(tags)}" + (" (локальный ИИ доступен как запасной)" if tags else " (моделей нет)"))
+        if ram and ram <= 4.5:
+            note(f"На этом ПК {ram:.1f} ГБ ОЗУ: локальный ИИ лучше не тяжелее «{rec_ollama}» или через API.")
+
+    stored = load_api_key()
+    plain = ""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            plain = str(json.load(f).get("api_key") or "").strip()
+    except Exception:
+        pass
+    if stored:
+        ok(f"Ключ OpenRouter сохранён в Windows Credential Manager ({len(stored)} симв.)")
+        if plain:
+            warn("В config.json ещё остался открытый ключ — сохраните настройки ещё раз, чтобы он удалился.")
+    elif plain:
+        warn("Ключ OpenRouter пока лежит открытым текстом в config.json — при сохранении перенесётся в Credential Manager.")
+    elif prov == PROV_API:
+        err("Ключ OpenRouter не задан — вставьте его в поле «Ключ API» (получить: openrouter.ai/keys).")
+    else:
+        note("Ключ OpenRouter не задан — понадобится, если переключитесь на API.")
+
+    if prov == PROV_API:
+        ok(f"Провайдер ИИ: API (OpenRouter), модель «{api_model or 'не задана'}»")
+    else:
+        ok(f"Провайдер ИИ: Ollama, модель «{ollama_model}»")
+
+    try:
+        from importlib.metadata import version as pkg_version
+        ytv = pkg_version("yt-dlp")
+        latest = ""
+        state_path = os.path.join(DATA_DIR, "ytdlp_update.json")
+        if os.path.isfile(state_path):
+            with open(state_path, encoding="utf-8") as f:
+                latest = str(json.load(f).get("latest") or "")
+        if latest and _version_key(latest) > _version_key(ytv):
+            note(f"yt-dlp {ytv}: доступна версия {latest} — обновится сам при следующем скачивании.")
+        else:
+            ok(f"yt-dlp {ytv}" + (f" (последняя проверенная: {latest})" if latest else ""))
+    except Exception:
+        err("yt-dlp не установлен (pip install yt-dlp).")
+
+    mode_label = {"direct": "напрямую", "proxy": "через системный прокси"}.get(yt_mode, "авто (напрямую → прокси)")
+    lines.append(f"Режим YouTube: {mode_label}.")
+
+    if errors:
+        lines.append(f"Итого: ошибок — {errors}, предупреждений — {warns}.")
+    elif warns:
+        lines.append(f"Итого: всё готово, но есть предупреждения: {warns} (см. строки с «!»).")
+    else:
+        lines.append("Итого: всё готово, ошибок и предупреждений нет.")
+    return "\n".join(lines)
 
 
 def openrouter_chat(model, system, user, api_key, timeout=300):
@@ -641,30 +1277,98 @@ def ensure_model(name, log=print):
     return dest
 
 
-def transcribe(path, model_name, log=print):
+def _eta_text(sec):
+    sec = max(int(sec), 0)
+    if sec >= 3600:
+        return f"{sec // 3600} ч {(sec % 3600) // 60} мин"
+    if sec >= 60:
+        return f"{sec // 60} мин"
+    return f"{sec} с"
+
+
+def _save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def transcribe(path, model_name, log=print, checkpoint=None, stop_event=None):
     from faster_whisper import WhisperModel
     d = ensure_model(model_name, log)
     log(f"Модель «{model_name}» на месте, распознаю речь…")
-    model = WhisperModel(d, device="cpu", compute_type="int8")
     total = _duration(path)
+    out, resume_at = [], 0.0
+    if checkpoint and os.path.exists(checkpoint):
+        try:
+            with open(checkpoint, encoding="utf-8") as f:
+                data = json.load(f)
+            out = [(float(x[0]), float(x[1]), x[2], [list(w) for w in (x[3] if len(x) > 3 else [])])
+                   for x in data if len(x) >= 3]
+            if out:
+                resume_at = max(float(x[1]) for x in out)
+                log(f"Продолжаю распознавание с {hms(resume_at)} — сохранено {len(out)} фраз.")
+        except Exception:
+            out, resume_at = [], 0.0
+    model = WhisperModel(d, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+    if resume_at >= total > 0:
+        return out
+    audio_arg, kw = path, {}
+    if resume_at > 0:
+        from faster_whisper.audio import decode_audio
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+        audio = decode_audio(path, sampling_rate=16000)
+        clips = []
+        for ch in get_speech_timestamps(audio, VadOptions()):
+            a, b = ch["start"] / 16000.0, ch["end"] / 16000.0
+            if b <= resume_at + 0.05:
+                continue
+            clips.extend([round(max(a, resume_at), 3), round(b, 3)])
+        if not clips:
+            return out
+        audio_arg, kw = audio, {"clip_timestamps": clips}
     # word_timestamps — тайминги по словам: из них редактор собирает
     # покадровые субтитры (текущее слово подсвечивается)
-    segs, _ = model.transcribe(path, vad_filter=True, condition_on_previous_text=False,
-                               word_timestamps=True)
-    out, last = [], time.time()
-    for s in segs:
-        if s.text.strip():
-            words = [[w.word.strip(), round(float(w.start), 3), round(float(w.end), 3)]
-                     for w in (s.words or []) if w.word.strip()]
-            out.append((round(float(s.start), 3), round(float(s.end), 3), s.text.strip(), words))
-        now = time.time()
-        if total and now - last >= 2:
-            last = now
-            log(f"  распознано: {int(s.end * 100 / total)}% ({hms(s.end)} из {hms(total)})")
+    segs, _ = model.transcribe(audio_arg, vad_filter=True, condition_on_previous_text=False,
+                               word_timestamps=True, **kw)
+    last, last_save = 0.0, time.monotonic()
+    t0 = time.monotonic()
+    dirty = False
+    try:
+        for s in segs:
+            if stop_event and stop_event.is_set():
+                raise RuntimeError("Распознавание остановлено")
+            if resume_at > 0 and s.end <= resume_at + 0.05:
+                continue
+            if s.text.strip():
+                words = [[w.word.strip(), round(float(w.start), 3), round(float(w.end), 3)]
+                         for w in (s.words or []) if w.word.strip()]
+                out.append((round(float(s.start), 3), round(float(s.end), 3), s.text.strip(), words))
+                dirty = True
+            now = time.monotonic()
+            if dirty and checkpoint and now - last_save >= 5:
+                try:
+                    _save_json(checkpoint, out)
+                except OSError:
+                    pass
+                last_save, dirty = now, False
+            if total and now - last >= 2:
+                last = now
+                pct = min(100, int(s.end * 100 / total))
+                speed = max(s.end - resume_at, 0.01) / max(now - t0, 0.01)
+                eta = (total - s.end) / speed if speed > 0 else 0
+                extra = f" · осталось ~{_eta_text(eta)}" if 0 < pct < 100 else ""
+                log(f"  распознано: {pct}% ({hms(s.end)} из {hms(total)}){extra}")
+    finally:
+        if dirty and checkpoint:
+            try:
+                _save_json(checkpoint, out)
+            except OSError:
+                pass
     return out
 
 
-def transcribe_cached(path, model_name, log=print):
+def transcribe_cached(path, model_name, log=print, stop_event=None):
     """Расшифровка с кэшем: один и тот же файл не распознаём дважды."""
     cf = None
     try:
@@ -680,13 +1384,15 @@ def transcribe_cached(path, model_name, log=print):
             return segs
     except Exception:
         cf = None
-    segs = transcribe(path, model_name, log)
+    part = cf + ".part" if cf else None
+    segs = transcribe(path, model_name, log, part, stop_event)
     if cf:
         try:
             os.makedirs(TR_CACHE, exist_ok=True)
-            with open(cf, "w", encoding="utf-8") as f:
-                json.dump(segs, f, ensure_ascii=False)
-        except Exception:
+            _save_json(cf, segs)
+            if part and os.path.exists(part):
+                os.remove(part)
+        except OSError:
             pass
     return segs
 
@@ -914,12 +1620,10 @@ class App(tk.Tk):
             base, made = time.strftime("%Y%m%d_%H%M%S"), 0
             with tempfile.TemporaryDirectory() as wd:
                 if kind == "url":
-                    from yt_dlp import YoutubeDL
                     log("Скачиваю видео…")
                     opts = ydl_opts({"format": "bv*[height<=1080]+ba/b[height<=1080]/b", "quiet": True,
                                      "outtmpl": os.path.join(wd, "src.%(ext)s"), "merge_output_format": "mp4"})
-                    with YoutubeDL(opts) as y:
-                        y.download([data])
+                    yt_download(data, opts, log, mode=load_cfg().get("yt_mode", "auto"))
                     data, kind = glob.glob(os.path.join(wd, "src.*"))[0], "video"
                 if kind == "video":
                     log("Распознаю речь (при первом запуске модель скачивается ~480 МБ, это долго)…")
