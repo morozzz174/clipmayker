@@ -413,6 +413,29 @@ class Preview(QDialog):
         self.finished.connect(lambda *_: self.p.stop())
 
 
+class TextDialog(QDialog):
+    """Окно с готовым текстом (оценка клипа, серия) — результат можно скопировать."""
+
+    def __init__(self, title, text, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(560, 480)
+        lay = QVBoxLayout(self)
+        ed = QPlainTextEdit(text, self)
+        ed.setReadOnly(True)
+        ed.setStyleSheet("font-size:13px;")
+        lay.addWidget(ed)
+        row = QHBoxLayout()
+        b_copy = QPushButton("Скопировать")
+        b_copy.setToolTip("Скопировать текст в буфер обмена")
+        b_copy.clicked.connect(lambda: QApplication.clipboard().setText(ed.toPlainText()))
+        b_close = QPushButton("Закрыть")
+        b_close.clicked.connect(self.accept)
+        row.addWidget(b_copy)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+
+
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -579,6 +602,14 @@ class Main(QMainWindow):
                              "· цепляющий заголовок\n· текст поверх видео\n· 5 хештегов\n"
                              "· сценарий озвучки (если поле озвучки пустое)")
         b_improve.clicked.connect(self.improve)
+        b_review = QPushButton("⭐ Оценить клип")
+        b_review.setToolTip("ИИ оценит фрагмент по 10-балльной шкале:\n"
+                            "что цепляет, что мешает и как усилить одним действием.")
+        b_review.clicked.connect(self.review)
+        b_series = QPushButton("🎬 Серия: 3 продолжения")
+        b_series.setToolTip("ИИ придумает 3 следующих ролика на эту тему:\n"
+                            "заголовок, текст поверх видео и крючок для первых секунд.")
+        b_series.clicked.connect(self.series)
         b_pv, b_save, b_all = QPushButton("Предпросмотр 9:16"), QPushButton("Сохранить ролик…"), QPushButton("Сохранить все…")
         b_pv.setToolTip("Посмотреть выбранный клип в формате 9:16 — с текстами и озвучкой")
         b_save.setToolTip("Сохранить выбранный клип в MP4")
@@ -588,7 +619,7 @@ class Main(QMainWindow):
         b_all.clicked.connect(self.save_all)
         self.status = QLabel("Откройте видео или вставьте ссылку и нажмите «Найти моменты».")
         self.status.setWordWrap(True)
-        self.btns = [self.b_find, b_improve, b_clean, b_pv, b_save, b_all]
+        self.btns = [self.b_find, b_improve, b_review, b_series, b_clean, b_pv, b_save, b_all]
 
         for sig in (self.ttl.textChanged, self.caption.textChanged, self.tags.textChanged,
                     self.voice.textChanged, self.music.textChanged,
@@ -616,7 +647,7 @@ class Main(QMainWindow):
                     self.track,
                     QLabel("Озвучка"), self.voice, self.vname, QLabel("Музыка и громкость"),
                     box(QHBoxLayout, self.music, b_music), self.mvol, self.mute,
-                    b_improve, b_pv, b_save, b_all, self.status)
+                    b_improve, b_review, b_series, b_pv, b_save, b_all, self.status)
         root = QHBoxLayout()
         root.addLayout(left, 2)
         root.addLayout(mid, 5)
@@ -1014,6 +1045,70 @@ class Main(QMainWindow):
         self.segs = r
         self.status.setText(f"Субтитры почищены: изменено фраз {n} из {len(r)}. "
                             "Сделайте предпросмотр, чтобы увидеть результат.")
+
+    # --- ИИ оценивает клип и придумывает серию ---
+    def _ai_ctx(self):
+        """Общее для ИИ-кнопок: фрагмент выбранного клипа + настройки провайдера."""
+        c = self.cur()
+        if self.busy:
+            return None
+        if not c or not self.segs:
+            self.status.setText("Сначала нажмите «Найти моменты» — ИИ работает на расшифровке речи.")
+            return None
+        frag = [s for s in self.segs if s[1] > c.start and s[0] < c.end] or self.segs
+        url = core.load_cfg().get("ollama_url", "http://localhost:11434")
+        return frag, self.model.text().strip(), url, self.ai_chat()
+
+    def review(self):
+        ctx = self._ai_ctx()
+        if not ctx:
+            return
+        frag, model, url, chat = ctx
+        self.set_busy(True)
+        self.status.setText("ИИ оценивает клип…")
+        self.bg(lambda: core.ai_review(frag, model, url, self.bus.msg.emit, chat), self.reviewed)
+
+    def reviewed(self, r, e):
+        self.set_busy(False)
+        if e:
+            self.status.setText(f"ИИ недоступен: {str(e)[-300:]}")
+            return
+        if not r or not (r.get("verdict") or r.get("score")):
+            self.status.setText("ИИ не смог оценить клип — попробуйте ещё раз.")
+            return
+        lines = [f"⭐ {r['score']}/10 — {r.get('verdict', '')}", ""]
+        for k, name in (("good", "Что цепляет"), ("bad", "Что мешает"), ("fix", "Как усилить")):
+            if r.get(k):
+                lines.append(f"{name}: {r[k]}")
+        TextDialog("Оценка клипа", "\n".join(lines), self).exec()
+        self.status.setText(f"Оценка клипа: {r['score']}/10 — {r.get('verdict', '')}")
+
+    def series(self):
+        ctx = self._ai_ctx()
+        if not ctx:
+            return
+        frag, model, url, chat = ctx
+        self.set_busy(True)
+        self.status.setText("ИИ придумывает серию продолжений…")
+        self.bg(lambda: core.ai_series(frag, model, url, self.bus.msg.emit, chat), self.series_done)
+
+    def series_done(self, r, e):
+        self.set_busy(False)
+        if e:
+            self.status.setText(f"ИИ недоступен: {str(e)[-300:]}")
+            return
+        if not r:
+            self.status.setText("ИИ не смог придумать продолжения — попробуйте ещё раз.")
+            return
+        lines = []
+        for i, it in enumerate(r, 1):
+            lines.append(f"{i}. {it.get('title') or '—'}")
+            for k, name in (("caption", "Текст сверху"), ("hook", "Крючок"), ("idea", "О чём ролик")):
+                if it.get(k):
+                    lines.append(f"   {name}: {it[k]}")
+            lines.append("")
+        TextDialog("Серия: 3 продолжения", "\n".join(lines), self).exec()
+        self.status.setText(f"Серия готова: продолжений — {len(r)}.")
 
     # --- предпросмотр и сохранение ---
     def preview(self):

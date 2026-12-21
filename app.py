@@ -342,6 +342,65 @@ def ai_improve(fragment, model, url, log, chat=None):
             "voice": str(d.get("voice") or "").strip()}
 
 
+def ai_review(fragment, model, url, log, chat=None):
+    """Оценка клипа: держит внимание или слабый, что цепляет и как усилить.
+
+    fragment — [(t0, t1, text, words)]. Возвращает dict с ключами
+    score (0-10), verdict, good, bad, fix (пустые строки, если не ответили).
+    """
+    text = "\n".join(f"{a:.0f}-{b:.0f}с: {t}" for a, b, t, *_ in fragment)
+    user = (f"Фрагмент вертикального видео (реплики с таймкодами):\n{text}\n\n"
+            "Оцени фрагмент как редактор Shorts/Reels/TikTok:\n"
+            "- score: оценка 0-10 (10 — цепляет с первой секунды и держит до конца);\n"
+            "- verdict: короткий вердикт до 40 символов, по делу;\n"
+            "- good: что в нём работает (1 предложение);\n"
+            "- bad: что мешает (1 предложение);\n"
+            "- fix: как усилить конкретным действием (1 предложение).\n"
+            "Все поля — по-русски, коротко и по делу.\n"
+            'Ответь JSON вида {"score":8,"verdict":"...","good":"...","bad":"...","fix":"..."}')
+    log("ИИ оценивает клип…")
+    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    d = parse_json(raw)
+    try:
+        score = int(float(str(d.get("score")).strip().rstrip("/10")))
+    except Exception:
+        score = 0
+    return {"score": max(0, min(10, score)),
+            "verdict": str(d.get("verdict") or "").strip()[:80],
+            "good": str(d.get("good") or "").strip()[:300],
+            "bad": str(d.get("bad") or "").strip()[:300],
+            "fix": str(d.get("fix") or "").strip()[:300]}
+
+
+def ai_series(fragment, model, url, log, chat=None):
+    """Серия продолжений: 3 идеи следующих роликов с крючками.
+
+    fragment — [(t0, t1, text, words)]. Возвращает список dict
+    {title, caption, hook, idea} (до 3 штук).
+    """
+    text = "\n".join(f"{a:.0f}-{b:.0f}с: {t}" for a, b, t, *_ in fragment)
+    user = (f"Ролик (реплики с таймкодами):\n{text}\n\n"
+            "Придумай серию из 3 продолжений — следующих вертикальных роликов "
+            "на эту же тему, чтобы удержать аудиторию. Для каждого:\n"
+            "- title: цепляющий заголовок до 60 символов;\n"
+            "- caption: текст поверх видео, 3-7 слов;\n"
+            "- hook: крючок — что сказать в первые 2-3 секунды (1 предложение);\n"
+            "- idea: о чём ролик (1 предложение).\n"
+            "Все поля — по-русски, заголовки цепляющие.\n"
+            'Ответь JSON вида {"series":[{"title":"...","caption":"...",'
+            '"hook":"...","idea":"..."}]}')
+    log("ИИ придумывает серию продолжений…")
+    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    d = parse_json(raw)
+    arr = d.get("series") if isinstance(d, dict) else d
+    out = []
+    for it in (arr or [])[:3]:
+        if isinstance(it, dict):
+            out.append({k: str(it.get(k) or "").strip()[:160]
+                        for k in ("title", "caption", "hook", "idea")})
+    return out
+
+
 def _words_fit(words, text, a, b):
     """Слова сегмента под новый текст субтитра.
 
