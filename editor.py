@@ -446,6 +446,10 @@ class Bus(QObject):
     stage = Signal(int)        # 0 скачивание, 1 речь, 2 ИИ/нарезка, 3 готово
 
 
+class Stopped(Exception):
+    """Пользователь сам остановил работу кнопкой «Остановить»."""
+
+
 class Preview(QDialog):
     def __init__(self, path, parent):
         super().__init__(parent)
@@ -493,12 +497,15 @@ class Main(QMainWindow):
         self.wd = tempfile.mkdtemp()
         self.src, self.segs, self.clips = "", [], []
         self.loading = self.busy = False
+        self._stop = threading.Event()             # взводится кнопкой «Остановить»
+        self._stoppable = False                    # либо идёт анализ (find), его и останавливаем
         self.n = 0
         self.bus = Bus()
         self.bus.done.connect(lambda cb, r, e: cb(r, e))
         self.bus.msg.connect(lambda m: self.status.setText(m))
         self.bus.stage.connect(self.on_stage)
         self._stage_i, self._stage_t0, self._stage_dur, self._stage_err = -1, 0.0, {}, False
+        self._stage_stop = False                   # текущий этап прерван пользователем
         self._need_dl = False
         self._tick = QTimer(self)                   # обновляет счётчик секунд текущего этапа
         self._tick.setInterval(1000)
@@ -529,6 +536,11 @@ class Main(QMainWindow):
                                "напишет заголовки, текст сверху и хештеги.\n"
                                "Может занять минуту-другую: сначала распознавание речи, потом ИИ.")
         self.b_find.clicked.connect(self.find)
+        self.b_stop = QPushButton("⏹ Остановить")
+        self.b_stop.setToolTip("Прервать скачивание по ссылке и анализ.\n"
+                               "Программа не закроется: останется как есть, можно начать заново.")
+        self.b_stop.clicked.connect(self.stop_work)
+        self.b_stop.setVisible(False)              # показываем, только пока что-то идёт
         self.stage = QLabel("")
         self.stage.setWordWrap(True)
         self.stage.setStyleSheet("color:#334455; background:#f6f8fa; border:1px solid #dde3ea; "
@@ -686,7 +698,7 @@ class Main(QMainWindow):
             sig.connect(lambda *_: self.update_overlay(self.player.position()))
 
         left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, b_dl),
-                   self.b_find, self.stage,
+                   box(QHBoxLayout, self.b_find, self.b_stop), self.stage,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
                    box(QHBoxLayout, self.api_key),
@@ -727,6 +739,20 @@ class Main(QMainWindow):
         for b in self.btns:
             b.setEnabled(not v)
 
+    # --- остановка длинной работы (скачивание по ссылке, анализ) ---
+    def stop_work(self):
+        """Прервать текущее скачивание/анализ, не закрывая программу."""
+        if not self.busy or not self._stoppable:
+            return
+        self._stop.set()
+        self.b_stop.setEnabled(False)
+        self.status.setText("Останавливаю…")
+
+    def _check_stop(self):
+        """Граница этапа: если попросили остановить — выходим из analyze()."""
+        if self._stop.is_set():
+            raise Stopped("Работа остановлена")
+
     # --- трекер этапов: что уже сделано, что идёт сейчас ---
     def _stage_names(self):
         return ["Скачивание видео" if self._need_dl else "Видео открыто",
@@ -739,6 +765,7 @@ class Main(QMainWindow):
         now = time.time()
         if i == 0:                                # новый разбор — обнуляем прошлый
             self._stage_dur, self._stage_err = {}, False
+            self._stage_stop = False
             self._stage_i, self._stage_t0 = 0, now
             self._render_stage()
             return
@@ -754,6 +781,8 @@ class Main(QMainWindow):
         for k, name in enumerate(self._stage_names()):
             if k == self._stage_i and self._stage_err:
                 mark = "✗"
+            elif k == self._stage_i and self._stage_stop:
+                mark = "⏹"                        # этап прерван кнопкой «Остановить»
             elif k == 3 and self._stage_i >= 3:
                 mark = "✓"
             elif k in self._stage_dur or k < self._stage_i:
@@ -915,9 +944,17 @@ class Main(QMainWindow):
 
     # --- поиск моментов ---
     @staticmethod
-    def _dl_hook(bus):
-        """Прогресс скачивания с YouTube: проценты, скорость, остаток времени."""
+    def _dl_hook(bus, stop=None):
+        """Прогресс скачивания с YouTube: проценты, скорость, остаток времени.
+
+        Если взведена кнопка «Остановить» (stop) — бросает DownloadCancelled:
+        yt-dlp прерывает скачивание и отдаёт управление наружу.
+        """
+        from yt_dlp.utils import DownloadCancelled
+
         def hook(st):
+            if stop is not None and stop.is_set():
+                raise DownloadCancelled("Скачивание остановлено")
             if st.get("status") == "downloading":
                 total = st.get("total_bytes") or st.get("total_bytes_estimate") or 0
                 done = st.get("downloaded_bytes") or 0
@@ -944,27 +981,44 @@ class Main(QMainWindow):
             prefix = os.path.join(core.DL_DIR, f"src_{stamp}_")
             opts = {"format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "quiet": True,
                     "outtmpl": prefix + "%(title).60B.%(ext)s", "merge_output_format": "mp4",
-                    "progress_hooks": [self._dl_hook(self.bus)]}
-            with YoutubeDL(opts) as y:
-                y.download([data])
+                    "progress_hooks": [self._dl_hook(self.bus, self._stop)]}
+            try:
+                with YoutubeDL(opts) as y:
+                    y.download([data])
+            except Exception as ex:
+                # остановка кнопкой приходит как DownloadCancelled — файл недокачан
+                if self._stop.is_set() or type(ex).__name__ == "DownloadCancelled":
+                    for p in glob.glob(glob.escape(prefix) + "*"):
+                        try:
+                            os.remove(p)           # подчищаем .part, чтобы не мусорить
+                        except OSError:
+                            pass
+                    raise Stopped("Скачивание остановлено") from ex
+                raise
             got = glob.glob(glob.escape(prefix) + "*")
             data = got[0] if got else glob.glob(os.path.join(self.wd, "src.*"))[0]
             self.bus.msg.emit(f"Исходник сохранён: {data}")
         elif kind != "video":
             raise RuntimeError("Нужна ссылка на видео или путь к видеофайлу.")
+        self._check_stop()
         self.bus.stage.emit(1)
         self.bus.msg.emit("Распознаю речь (при первом запуске модель скачивается ~480 МБ)…")
         segs = core.transcribe_cached(data, self.wmodel.currentText(), self.bus.msg.emit)
+        self._check_stop()
         if not segs:
             self.bus.stage.emit(3)
             return data, segs, []                 # речи нет — ИИ подбирать нечего
         self.bus.stage.emit(2)
         picks = []
         if use_ai:
+            self._check_stop()
             try:
                 picks = core.ai_pick(segs, 25, 55, 6, model, "http://localhost:11434", self.bus.msg.emit, chat)
             except Exception as e:
+                if self._stop.is_set():
+                    raise Stopped("Работа остановлена") from e
                 self.bus.msg.emit(f"ИИ недоступен ({e}), режу по длине…")
+        self._check_stop()
         if not picks:
             picks = [(g, "", "", "") for g in core.plan_clips(segs, 25, 55)]
         self.bus.stage.emit(3)
@@ -988,6 +1042,10 @@ class Main(QMainWindow):
                    font_text=self.font.currentText(), text_color=self.color.currentText())
         core.save_cfg(cfg)                     # ключ остаётся в %LOCALAPPDATA%, в git не попадает
         chat = self.ai_chat(cfg)
+        self._stop.clear()
+        self._stoppable = True
+        self.b_stop.setVisible(True)
+        self.b_stop.setEnabled(True)
         self.set_busy(True)
         self.status.setText("Анализ видео, это может занять несколько минут…")
         self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat), self.analyzed)
@@ -1002,7 +1060,17 @@ class Main(QMainWindow):
                               self.api_key.text().strip())
 
     def analyzed(self, r, e):
+        self._stoppable = False
+        self.b_stop.setVisible(False)
         self.set_busy(False)
+        if isinstance(e, Stopped):
+            # прерывание кнопкой — не ошибка: этап помечаем ⏹, дальше всё по новой
+            self._stage_stop = True
+            if self._stage_i >= 0:                # замораживаем счётчик секунд этапа
+                self._stage_dur.setdefault(self._stage_i, time.time() - self._stage_t0)
+            self._render_stage()
+            self.status.setText(f"⏹ {e}. Программа готова к новому запуску.")
+            return
         if e:
             self._stage_err = True
             self._render_stage()
