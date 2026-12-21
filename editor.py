@@ -979,9 +979,9 @@ class Main(QMainWindow):
             os.makedirs(core.DL_DIR, exist_ok=True)
             stamp = time.strftime("%Y%m%d_%H%M%S")
             prefix = os.path.join(core.DL_DIR, f"src_{stamp}_")
-            opts = {"format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "quiet": True,
-                    "outtmpl": prefix + "%(title).60B.%(ext)s", "merge_output_format": "mp4",
-                    "progress_hooks": [self._dl_hook(self.bus, self._stop)]}
+            opts = core.ydl_opts({"format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "quiet": True,
+                                  "outtmpl": prefix + "%(title).60B.%(ext)s", "merge_output_format": "mp4",
+                                  "progress_hooks": [self._dl_hook(self.bus, self._stop)]})
             try:
                 with YoutubeDL(opts) as y:
                     y.download([data])

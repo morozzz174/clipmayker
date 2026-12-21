@@ -75,6 +75,22 @@ def tool(name):
 FFMPEG, FFPROBE = tool("ffmpeg"), tool("ffprobe")
 
 
+def ydl_opts(base=None):
+    """Настройки yt-dlp: cookies браузера, JS-рантайм (Deno) и локальный ffmpeg."""
+    opts = dict(base or {})
+    opts.setdefault("proxy", "")
+    cookie = os.path.join(DATA_DIR, "cookies.txt")
+    if os.path.isfile(cookie):
+        opts.setdefault("cookiefile", cookie)
+    deno = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "Deno")
+    if os.path.isfile(os.path.join(deno, "deno.exe")):
+        opts.setdefault("js_runtimes", {"deno": {"path": deno}})
+    opts.setdefault("remote_components", ["ejs:github"])
+    if FFMPEG:
+        opts.setdefault("ffmpeg_location", FFMPEG)
+    return opts
+
+
 def run(cmd, cwd=None):
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", creationflags=NOWIN)
@@ -900,8 +916,8 @@ class App(tk.Tk):
                 if kind == "url":
                     from yt_dlp import YoutubeDL
                     log("Скачиваю видео…")
-                    opts = {"format": "bv*[height<=1080]+ba/b[height<=1080]/b", "quiet": True,
-                            "outtmpl": os.path.join(wd, "src.%(ext)s"), "merge_output_format": "mp4"}
+                    opts = ydl_opts({"format": "bv*[height<=1080]+ba/b[height<=1080]/b", "quiet": True,
+                                     "outtmpl": os.path.join(wd, "src.%(ext)s"), "merge_output_format": "mp4"})
                     with YoutubeDL(opts) as y:
                         y.download([data])
                     data, kind = glob.glob(os.path.join(wd, "src.*"))[0], "video"
