@@ -506,10 +506,16 @@ def ollama_chat(url, model, system, user, timeout=900):
 # --- настройки ИИ: провайдер, модель и ключ API ---
 # хранятся в %LOCALAPPDATA%\ClipMaker\config.json — вне репозитория, в git не попадают
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
-PROV_OLLAMA, PROV_API = "Ollama (локально)", "API (OpenRouter)"
+PROV_OLLAMA, PROV_API, PROV_GROQ = ("Ollama (локально)", "API (OpenRouter)",
+                                    "API (Groq)")
+API_PROVIDERS = (PROV_API, PROV_GROQ)
 API_DEFAULT_MODEL = "openrouter/free"     # маршрутизатор: сам выбирает бесплатную модель
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 API_CRED_TARGET = "ClipMaker:OpenRouter"
+GROQ_CRED_TARGET = "ClipMaker:Groq"
+KEY_FIELDS = (("api_key", PROV_API, "OpenRouter"), ("groq_api_key", PROV_GROQ, "Groq"))
 
 
 def _cred_types():
@@ -533,31 +539,39 @@ def _cred_types():
     return ctypes, CREDENTIALW
 
 
-def save_api_key(key):
+def _key_target(provider=PROV_API):
+    return GROQ_CRED_TARGET if provider == PROV_GROQ else API_CRED_TARGET
+
+
+def _key_label(provider=PROV_API):
+    return "Groq" if provider == PROV_GROQ else "OpenRouter"
+
+
+def save_api_key(key, provider=PROV_API):
     key = (key or "").strip()
     if not key:
-        return delete_api_key()
+        return delete_api_key(provider)
     try:
         ctypes, CREDENTIALW = _cred_types()
         blob = ctypes.create_unicode_buffer(key)
         cred = CREDENTIALW()
         cred.Type = 1
-        cred.TargetName = API_CRED_TARGET
-        cred.Comment = "ClipMaker OpenRouter API key"
+        cred.TargetName = _key_target(provider)
+        cred.Comment = f"ClipMaker {_key_label(provider)} API key"
         cred.CredentialBlobSize = ctypes.sizeof(blob) - ctypes.sizeof(ctypes.c_wchar)
         cred.CredentialBlob = ctypes.cast(blob, ctypes.POINTER(ctypes.c_ubyte))
         cred.Persist = 2
-        cred.UserName = "OpenRouter"
+        cred.UserName = _key_label(provider)
         return bool(ctypes.windll.advapi32.CredWriteW(ctypes.byref(cred), 0))
     except Exception:
         return False
 
 
-def load_api_key():
+def load_api_key(provider=PROV_API):
     try:
         ctypes, CREDENTIALW = _cred_types()
         pcred = ctypes.POINTER(CREDENTIALW)()
-        if not ctypes.windll.advapi32.CredReadW(API_CRED_TARGET, 1, 0, ctypes.byref(pcred)):
+        if not ctypes.windll.advapi32.CredReadW(_key_target(provider), 1, 0, ctypes.byref(pcred)):
             return ""
         try:
             size = int(pcred.contents.CredentialBlobSize)
@@ -569,10 +583,10 @@ def load_api_key():
         return ""
 
 
-def delete_api_key():
+def delete_api_key(provider=PROV_API):
     try:
         ctypes, _ = _cred_types()
-        ok = ctypes.windll.advapi32.CredDeleteW(API_CRED_TARGET, 1, 0)
+        ok = ctypes.windll.advapi32.CredDeleteW(_key_target(provider), 1, 0)
         return bool(ok)
     except Exception:
         return False
@@ -594,43 +608,51 @@ def load_cfg():
             cfg = {}
     except Exception:
         cfg = {}
-    plain = str(cfg.get("api_key", "") or "").strip()
-    stored = load_api_key()
-    if plain:
-        if stored != plain:
-            save_api_key(plain)
-        stored = load_api_key() or plain
-        if load_api_key() == plain:
-            cfg.pop("api_key", None)
-            try:
-                _write_cfg_file(cfg)
-            except Exception:
-                pass
-    cfg["api_key"] = stored
+    file_cfg = dict(cfg)
+    changed = False
+    for field, provider, _label in KEY_FIELDS:
+        plain = str(cfg.get(field, "") or "").strip()
+        stored = load_api_key(provider)
+        if plain:
+            if stored != plain:
+                save_api_key(plain, provider)
+            stored = load_api_key(provider) or plain
+            if load_api_key(provider) == plain:
+                file_cfg.pop(field, None)
+                changed = True
+        cfg[field] = stored
+    if changed:
+        try:
+            _write_cfg_file(file_cfg)
+        except Exception:
+            pass
     return cfg
 
 
 def save_cfg(cfg):
     try:
         data = dict(cfg or {})
-        has_key = "api_key" in data
-        key = str(data.pop("api_key", "") or "").strip()
-        if has_key:
+        for field, provider, _label in KEY_FIELDS:
+            if field not in data:
+                continue
+            key = str(data.pop(field, "") or "").strip()
             if key:
-                save_api_key(key)
+                save_api_key(key, provider)
             else:
-                delete_api_key()
+                delete_api_key(provider)
         _write_cfg_file(data)
     except Exception:
         pass
 
 
-def check_environment(provider="", api_model="", ollama_model="", speech_model="", yt_mode="auto"):
+def check_environment(provider="", api_model="", ollama_model="", speech_model="", yt_mode="auto",
+                      groq_model=""):
     """Проверка окружения для кнопки «Проверка»: что готово, что мешает и что сделать."""
     cfg = load_cfg()
     prov = provider or cfg.get("provider", PROV_OLLAMA)
     api_model = (api_model or cfg.get("api_model") or API_DEFAULT_MODEL).strip()
     ollama_model = (ollama_model or cfg.get("ollama_model") or default_ollama_model()).strip()
+    groq_model = (groq_model or cfg.get("groq_model") or GROQ_DEFAULT_MODEL).strip()
     speech_model = (speech_model or cfg.get("speech_model") or default_speech_model()).strip()
     ram = total_ram_gb()
     rec_ollama = default_ollama_model()
@@ -779,32 +801,40 @@ def check_environment(provider="", api_model="", ollama_model="", speech_model="
             else:
                 warn(f"На этом ПК {ram:.1f} ГБ ОЗУ: локальный ИИ может работать медленно. Если что — API (OpenRouter) или модель «{rec_ollama}».")
     else:
+        selected = "Groq" if prov == PROV_GROQ else "OpenRouter"
         if tags is None:
-            note("Ollama не запущена — не критично, выбран API (OpenRouter).")
+            note(f"Ollama не запущена — не критично, выбран API ({selected}).")
         else:
             ok(f"Ollama запущена, моделей: {len(tags)}" + (" (локальный ИИ доступен как запасной)" if tags else " (моделей нет)"))
         if ram and ram <= 4.5:
             note(f"На этом ПК {ram:.1f} ГБ ОЗУ: локальный ИИ лучше не тяжелее «{rec_ollama}» или через API.")
 
-    stored = load_api_key()
-    plain = ""
+    raw_plain = {}
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
-            plain = str(json.load(f).get("api_key") or "").strip()
+            raw = json.load(f)
+        raw_plain = {p: str(raw.get(field) or "").strip() for field, p, _label in KEY_FIELDS}
     except Exception:
         pass
-    if stored:
-        ok(f"Ключ OpenRouter сохранён в Windows Credential Manager ({len(stored)} симв.)")
-        if plain:
-            warn("В config.json ещё остался открытый ключ — сохраните настройки ещё раз, чтобы он удалился.")
-    elif plain:
-        warn("Ключ OpenRouter пока лежит открытым текстом в config.json — при сохранении перенесётся в Credential Manager.")
-    elif prov == PROV_API:
-        err("Ключ OpenRouter не задан — вставьте его в поле «Ключ API» (получить: openrouter.ai/keys).")
-    else:
-        note("Ключ OpenRouter не задан — понадобится, если переключитесь на API.")
+    key_urls = {"OpenRouter": "openrouter.ai/keys", "Groq": "console.groq.com/keys"}
+    for field, key_prov, label in KEY_FIELDS:
+        stored = load_api_key(key_prov)
+        plain = raw_plain.get(key_prov, "")
+        if stored:
+            ok(f"Ключ {label} сохранён в Windows Credential Manager ({len(stored)} симв.)")
+            if plain:
+                warn(f"В config.json ещё остался открытый ключ {label} — сохраните настройки ещё раз.")
+        elif plain:
+            warn(f"Ключ {label} пока лежит открытым текстом в config.json — при сохранении перенесётся в Credential Manager.")
+        elif prov == key_prov:
+            err(f"Ключ {label} не задан — вставьте его в поле «Ключ API» (получить: {key_urls[label]}).")
+        else:
+            note(f"Ключ {label} не задан — понадобится, если переключитесь на этого провайдера.")
 
-    if prov == PROV_API:
+    if prov == PROV_GROQ:
+        ok(f"Провайдер ИИ: API (Groq), модель «{groq_model or 'не задана'}»")
+        note("Groq: бесплатный лимит запросов; при ошибке 429 подождите минуту или переключитесь на OpenRouter.")
+    elif prov == PROV_API:
         ok(f"Провайдер ИИ: API (OpenRouter), модель «{api_model or 'не задана'}»")
     else:
         ok(f"Провайдер ИИ: Ollama, модель «{ollama_model}»")
@@ -836,19 +866,21 @@ def check_environment(provider="", api_model="", ollama_model="", speech_model="
     return "\n".join(lines)
 
 
-def openrouter_chat(model, system, user, api_key, timeout=300):
-    """Запрос к API OpenRouter (формат OpenAI): https://openrouter.ai/docs"""
+def openai_chat(url, host, label, model, system, user, api_key, timeout=300):
+    """Запрос к OpenAI-совместимому API (OpenRouter, Groq и т.п.)."""
     key = (api_key or "").strip()
     if not key:
-        raise RuntimeError("не задан ключ API — вставьте его в поле «Ключ API»")
+        raise RuntimeError(f"не задан ключ {label} — вставьте его в поле «Ключ API»")
     body = json.dumps({"model": model, "temperature": 0.3,
                        "messages": [{"role": "system", "content": system},
                                     {"role": "user", "content": user}]}).encode("utf-8")
-    req = urllib.request.Request(API_URL, data=body,
-                                 headers={"Content-Type": "application/json",
-                                          "Authorization": f"Bearer {key}",
-                                          "HTTP-Referer": "https://github.com/morozzz174/clipmayker",
-                                          "X-Title": "ClipMaker"})
+    headers = {"Content-Type": "application/json",
+               "Authorization": f"Bearer {key}",
+               "User-Agent": "ClipMaker/1.0"}
+    if label == "OpenRouter":
+        headers["HTTP-Referer"] = "https://github.com/morozzz174/clipmayker"
+        headers["X-Title"] = "ClipMaker"
+    req = urllib.request.Request(url, data=body, headers=headers)
     last = None
     for att in range(1, 4):                      # 429/5xx — временные, повторяем
         try:
@@ -856,13 +888,13 @@ def openrouter_chat(model, system, user, api_key, timeout=300):
                 j = json.load(r)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:300]
-            last = RuntimeError(f"API вернул {e.code}: {detail}")
+            last = RuntimeError(f"{label} вернул {e.code}: {detail}")
             if e.code not in (429, 500, 502, 503, 504):
                 raise last                        # ключ/модель/кредиты — повтор бессмысленен
             time.sleep(4 * att)
             continue
         except Exception as e:
-            last = RuntimeError(f"нет связи с openrouter.ai: {e}")
+            last = RuntimeError(f"нет связи с {host}: {e}")
             time.sleep(4 * att)
             continue
         msg = (j.get("choices") or [{}])[0].get("message") or {}
@@ -874,10 +906,22 @@ def openrouter_chat(model, system, user, api_key, timeout=300):
     raise last
 
 
+def openrouter_chat(model, system, user, api_key, timeout=300):
+    """Запрос к API OpenRouter (формат OpenAI): https://openrouter.ai/docs"""
+    return openai_chat(API_URL, "openrouter.ai", "OpenRouter", model, system, user, api_key, timeout)
+
+
+def groq_chat(model, system, user, api_key, timeout=300):
+    """Запрос к API Groq (OpenAI-совместимый): https://console.groq.com/docs"""
+    return openai_chat(GROQ_URL, "api.groq.com", "Groq", model, system, user, api_key, timeout)
+
+
 def make_chat(provider, model, url="", key=""):
     """Функция (system, user) -> ответ модели для выбранного провайдера."""
     if provider == PROV_API:
         return lambda s, u: openrouter_chat(model, s, u, key)
+    if provider == PROV_GROQ:
+        return lambda s, u: groq_chat(model, s, u, key)
     return lambda s, u: ollama_chat(url, model, s, u)
 
 
