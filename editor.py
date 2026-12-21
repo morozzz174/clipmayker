@@ -11,12 +11,12 @@ import time
 from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QObject, QPointF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget)
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow,
+                               QMessageBox, QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget)
 
 import app as core
 
@@ -106,12 +106,64 @@ def ass_rgb(color):
         return 255, 255, 255
 
 
+def paint_tokens(p, width, height, tokens, rgb, family, ratio, pos="top", y0=None):
+    """Рисует слова с чёрной обводкой по центру — в превью и на обложке.
+
+    tokens — [(слово, подсветить)]; ratio — размер шрифта долями высоты
+    (в рендере 46-53 px на 960); pos «top»/«bottom» выбирает край, если
+    y0 не задан. Возвращает нижнюю границу текста (ею можно подогнать
+    подпись снизу).
+    """
+    if not tokens:
+        return 0
+    f = QFont(family)
+    f.setBold(True)
+    f.setPixelSize(max(11, int(height * ratio)))
+    fm = QFontMetrics(f)
+    maxw = max(width - 20, 60)
+    # разбивка на строки по словам — как делает libass
+    lines, cur, wsum = [], [], 0
+    for tok in tokens:
+        tw, sp = fm.horizontalAdvance(tok[0]), (fm.horizontalAdvance(" ") if cur else 0)
+        if cur and wsum + sp + tw > maxw:
+            lines.append(cur)
+            cur, wsum = [], 0
+            sp = 0
+        cur.append(tok)
+        wsum += sp + tw
+    if cur:
+        lines.append(cur)
+    lh = fm.height()
+    pad = max(6, int(height * 0.045))                  # MarginV=45 на 960
+    if y0 is None:
+        total = lh * len(lines)
+        y0 = pad if pos == "top" else max(pad, height - total - pad)
+    p.setFont(f)
+    sw = max(1.0, height * 2 / 960)                    # обводка 2px в рендере
+    for line in lines:
+        lw = sum(fm.horizontalAdvance(t[0]) for t in line) + fm.horizontalAdvance(" ") * (len(line) - 1)
+        x, y = (width - lw) / 2, y0 + fm.ascent()
+        for tok, hl in line:
+            path = QPainterPath()
+            path.addText(QPointF(x, y), f, tok)
+            p.setPen(QPen(QColor(0, 0, 0), sw))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)                           # сначала обводка
+            p.setPen(Qt.NoPen)
+            c = (255, 255, 255) if hl and rgb == HILITE_RGB else \
+                (HILITE_RGB if hl else rgb)
+            p.setBrush(QColor(*c))
+            p.fillPath(path, QColor(*c))
+            x += fm.horizontalAdvance(tok) + fm.horizontalAdvance(" ")
+        y0 += lh
+    return y0
+
+
 class OverlayText(QWidget):
     """Текст поверх видео с чёрной обводкой — как в готовом ролике.
 
     tokens — [(слово, подсветить)]; pos «top» — как текст сверху (\\an8),
-    «bottom» — как субтитры. Размер шрифта — доля высоты кадра (в рендере
-    это 46-53 px на 960), поэтому превью выглядит как итоговый MP4.
+    «bottom» — как субтитры. Рисует paint_tokens().
     """
 
     def __init__(self, parent=None, pos="top", ratio=0.05):
@@ -131,49 +183,10 @@ class OverlayText(QWidget):
         self.update()
 
     def paintEvent(self, _):
-        if not self._tokens:
-            return
-        h = self.height()
-        f = QFont(self.family)
-        f.setBold(True)
-        f.setPixelSize(max(11, int(h * self._ratio)))
-        fm = QFontMetrics(f)
-        maxw = max(self.width() - 20, 60)
-        # разбивка на строки по словам — как делает libass
-        lines, cur, wsum = [], [], 0
-        for tok in self._tokens:
-            tw, sp = fm.horizontalAdvance(tok[0]), (fm.horizontalAdvance(" ") if cur else 0)
-            if cur and wsum + sp + tw > maxw:
-                lines.append(cur)
-                cur, wsum = [], 0
-                sp = 0
-            cur.append(tok)
-            wsum += sp + tw
-        if cur:
-            lines.append(cur)
-        lh = fm.height()
-        total = lh * len(lines)
-        pad = max(6, int(h * 0.045))                  # MarginV=45 на 960
-        y0 = pad if self._pos == "top" else max(pad, h - total - pad)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setFont(f)
-        sw = max(1.0, h * 2 / 960)                    # обводка 2px в рендере
-        for li, line in enumerate(lines):
-            lw = sum(fm.horizontalAdvance(t[0]) for t in line) + fm.horizontalAdvance(" ") * (len(line) - 1)
-            x, y = (self.width() - lw) / 2, y0 + li * lh + fm.ascent()
-            for tok, hl in line:
-                path = QPainterPath()
-                path.addText(QPointF(x, y), f, tok)
-                p.setPen(QPen(QColor(0, 0, 0), sw))
-                p.setBrush(Qt.NoBrush)
-                p.drawPath(path)                       # сначала обводка
-                p.setPen(Qt.NoPen)
-                rgb = (255, 255, 255) if hl and self._rgb == HILITE_RGB else \
-                      (HILITE_RGB if hl else self._rgb)
-                p.setBrush(QColor(*rgb))
-                p.fillPath(path, QColor(*rgb))
-                x += fm.horizontalAdvance(tok) + fm.horizontalAdvance(" ")
+        paint_tokens(p, self.width(), self.height(), self._tokens,
+                     self._rgb, self.family, self._ratio, self._pos)
 
 
 class VideoStage(QWidget):
@@ -321,6 +334,42 @@ def subject_offset(src, start, end, sample=0.5):
         x = 0
     _track_cache[key] = x
     return x
+
+
+def grab_frame(src, t, out, track=True):
+    """Один кадр 9:16 под обложку: обрезка как в ролике + масштаб 1080x1920.
+
+    t — секунда исходника; track — автокадр за героем (тот же x, что в render).
+    """
+    src, out = os.path.abspath(src), os.path.abspath(out)
+    x = subject_offset(src, max(0.0, t - 0.5), t + 0.5) if track else "(iw-ow)/2"
+    vf = f"crop=min(iw\\,ih*9/16):ih:x={x}:y=0,scale=1080:1920,setsar=1"
+    core.run([core.FFMPEG, "-y", "-ss", f"{t:.2f}", "-i", src, "-vf", vf,
+              "-frames:v", "1", out])
+    return out
+
+
+def draw_cover(path, text, sub, family, rgb):
+    """Крупная надпись + подпись поверх кадра — готовая обложка (PNG).
+
+    Текст рисуется той же paint_tokens, что и превью в плеере, поэтому
+    обложка совпадает со стилем ролика (шрифт, цвет, чёрная обводка).
+    """
+    img = QImage(path)
+    if img.isNull():
+        raise RuntimeError(f"не удалось прочитать кадр: {path}")
+    w, h = img.width(), img.height()
+    p = QPainter(img)
+    p.setRenderHint(QPainter.Antialiasing)
+    toks = [(t_, False) for t_ in str(text).split()] if str(text).strip() else []
+    # заголовок крупно (доля высоты как в ролике, но пошире) и ближе к центру
+    bottom = paint_tokens(p, w, h, toks, rgb, family, 0.085, "top", y0=int(h * 0.18))
+    if sub and str(sub).strip():
+        paint_tokens(p, w, h, [(t_, False) for t_ in str(sub).split()],
+                     rgb, family, 0.038, "top", y0=bottom + int(h * 0.03))
+    p.end()
+    img.save(path, "PNG")
+    return path
 
 
 def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial", color="&H00FFFFFF"):
@@ -610,6 +659,10 @@ class Main(QMainWindow):
         b_series.setToolTip("ИИ придумает 3 следующих ролика на эту тему:\n"
                             "заголовок, текст поверх видео и крючок для первых секунд.")
         b_series.clicked.connect(self.series)
+        b_cover = QPushButton("🖼 Обложка")
+        b_cover.setToolTip("Картинка для публикации: кадр из клипа 9:16\n"
+                           "с крупной надписью. ИИ предложит текст — его можно поправить.")
+        b_cover.clicked.connect(self.cover)
         b_pv, b_save, b_all = QPushButton("Предпросмотр 9:16"), QPushButton("Сохранить ролик…"), QPushButton("Сохранить все…")
         b_pv.setToolTip("Посмотреть выбранный клип в формате 9:16 — с текстами и озвучкой")
         b_save.setToolTip("Сохранить выбранный клип в MP4")
@@ -619,7 +672,7 @@ class Main(QMainWindow):
         b_all.clicked.connect(self.save_all)
         self.status = QLabel("Откройте видео или вставьте ссылку и нажмите «Найти моменты».")
         self.status.setWordWrap(True)
-        self.btns = [self.b_find, b_improve, b_review, b_series, b_clean, b_pv, b_save, b_all]
+        self.btns = [self.b_find, b_improve, b_review, b_series, b_cover, b_clean, b_pv, b_save, b_all]
 
         for sig in (self.ttl.textChanged, self.caption.textChanged, self.tags.textChanged,
                     self.voice.textChanged, self.music.textChanged,
@@ -647,7 +700,7 @@ class Main(QMainWindow):
                     self.track,
                     QLabel("Озвучка"), self.voice, self.vname, QLabel("Музыка и громкость"),
                     box(QHBoxLayout, self.music, b_music), self.mvol, self.mute,
-                    b_improve, b_review, b_series, b_pv, b_save, b_all, self.status)
+                    b_improve, b_review, b_series, b_cover, b_pv, b_save, b_all, self.status)
         root = QHBoxLayout()
         root.addLayout(left, 2)
         root.addLayout(mid, 5)
@@ -1109,6 +1162,69 @@ class Main(QMainWindow):
             lines.append("")
         TextDialog("Серия: 3 продолжения", "\n".join(lines), self).exec()
         self.status.setText(f"Серия готова: продолжений — {len(r)}.")
+
+    # --- обложка ролика ---
+    def cover(self):
+        c = self.cur()
+        if self.busy:
+            return
+        if not c or not self.src:
+            self.status.setText("Сначала откройте видео и выберите клип.")
+            return
+        if self.ai.isChecked() and self.segs:
+            frag = [s for s in self.segs if s[1] > c.start and s[0] < c.end] or self.segs
+            chat, model = self.ai_chat(), self.model.text().strip()
+            url = core.load_cfg().get("ollama_url", "http://localhost:11434")
+            self.set_busy(True)
+            self.status.setText("ИИ придумывает текст обложки…")
+            self.bg(lambda: core.ai_cover(frag, model, url, self.bus.msg.emit, chat),
+                    self.cover_done)
+            return
+        self.cover_text({"text": c.caption.strip() or c.title, "sub": ""})
+
+    def cover_done(self, r, e):
+        self.set_busy(False)
+        if e:
+            self.status.setText(f"ИИ недоступен: {str(e)[-300:]} — беру текст клипа.")
+        r = r or {}
+        if not r.get("text"):
+            c = self.cur()
+            r = {"text": (c.caption.strip() if c else "") or (c.title if c else "Обложка"),
+                 "sub": ""}
+        self.cover_text(r)
+
+    def cover_text(self, r):
+        """Правка текста, выбор места сохранения, кадр + надпись."""
+        c = self.cur()
+        if not c:
+            return
+        text, ok = QInputDialog.getText(self, "Текст обложки",
+                                        "Крупная надпись (2-5 слов):",
+                                        QLineEdit.Normal, str(r.get("text") or ""))
+        if not ok or not text.strip():
+            self.status.setText("Обложка отменена.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить обложку",
+                                              fname(c.title) + "_обложка.png",
+                                              "PNG (*.png)")
+        if not path:
+            self.status.setText("Обложка отменена.")
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        try:
+            t = self.player.position() / 1000.0
+            if not (c.start <= t <= c.end):
+                t = (c.start + c.end) / 2              # кадр из середины клипа
+            self.status.setText("Собираю обложку…")
+            grab_frame(self.src, t, path, c.track)
+            draw_cover(path, text.strip(), str(r.get("sub") or ""),
+                       self.font.currentText(),
+                       ass_rgb(COLORS.get(self.color.currentText(), "&H00FFFFFF")))
+        except Exception as e:
+            self.status.setText(f"Обложка не получилась: {str(e)[-300:]}")
+            return
+        self.status.setText(f"Обложка сохранена: {path}")
 
     # --- предпросмотр и сохранение ---
     def preview(self):

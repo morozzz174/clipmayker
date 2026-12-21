@@ -401,6 +401,27 @@ def ai_series(fragment, model, url, log, chat=None):
     return out
 
 
+def ai_cover(fragment, model, url, log, chat=None):
+    """Текст для обложки ролика: крупная строка + короткая подпись.
+
+    fragment — [(t0, t1, text, words)]. Возвращает dict {text, sub}
+    (sub может быть пустой строкой).
+    """
+    text = "\n".join(f"{a:.0f}-{b:.0f}с: {t}" for a, b, t, *_ in fragment)
+    user = (f"Фрагмент вертикального видео (реплики с таймкодами):\n{text}\n\n"
+            "Придумай текст для обложки (thumbnail) этого ролика:\n"
+            "- text: 2-5 слов крупно, можно ЗАГЛАВНЫМИ — читается за секунду "
+            "и цепляет больше, чем заголовок;\n"
+            "- sub: одна короткая подпись под ним (до 40 символов) или пустая строка.\n"
+            "Все поля — по-русски, без кавычек внутри значений.\n"
+            'Ответь JSON вида {"text":"...","sub":"..."}')
+    log("ИИ придумывает текст обложки…")
+    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    d = parse_json(raw)
+    return {"text": str(d.get("text") or "").strip()[:60],
+            "sub": str(d.get("sub") or "").strip()[:80]}
+
+
 def _words_fit(words, text, a, b):
     """Слова сегмента под новый текст субтитра.
 
