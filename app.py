@@ -391,7 +391,33 @@ def maybe_update_ytdlp(log=print):
     return None
 
 
+class _YtLogger:
+    """Передаёт предупреждения/ошибки yt-dlp в журнал программы."""
+
+    def __init__(self, log):
+        self._log = log
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        msg = str(msg or "").strip()
+        if msg and not msg.startswith("[debug]"):
+            self._log(msg)
+
+    def warning(self, msg):
+        msg = str(msg or "").strip()
+        if msg:
+            self._log("yt-dlp: " + msg)
+
+    def error(self, msg):
+        msg = str(msg or "").strip()
+        if msg:
+            self._log("yt-dlp: " + msg)
+
+
 def yt_download(url, opts, log=print, mode="auto", stop_event=None):
+    log("YouTube: проверяю yt-dlp, Deno и cookies…")
     try:
         maybe_update_ytdlp(log)
     except Exception:
@@ -406,6 +432,7 @@ def yt_download(url, opts, log=print, mode="auto", stop_event=None):
     if deno:
         base.setdefault("js_runtimes", {"deno": {"path": os.path.dirname(deno)}})
     base.setdefault("remote_components", ["ejs:github"])
+    base.setdefault("socket_timeout", 25)
     if FFMPEG:
         base.setdefault("ffmpeg_location", FFMPEG)
     if not os.path.isfile(YT_COOKIES):
@@ -427,6 +454,39 @@ def yt_download(url, opts, log=print, mode="auto", stop_event=None):
             o.pop("proxy", None)
         else:
             o["proxy"] = proxy
+        done = threading.Event()
+        t0 = time.monotonic()
+        last = [t0]
+
+        def note(msg, _last=last):
+            _last[0] = time.monotonic()
+            if msg:
+                log(msg)
+
+        def beat(_label=label, _done=done, _last=last, _t0=t0):
+            while not _done.wait(10):
+                if stop_event and stop_event.is_set():
+                    return
+                idle = time.monotonic() - _last[0]
+                if idle >= 9:
+                    log(f"YouTube: {_label} — ответа/данных нет уже {int(idle)} с "
+                        f"(попытка идёт {int(time.monotonic() - _t0)} с)…")
+
+        o["logger"] = _YtLogger(note)
+        hooks = list(o.get("progress_hooks") or [])
+
+        def touched(hook, _last=last):
+            def wrapped(st):
+                _last[0] = time.monotonic()
+                return hook(st)
+            return wrapped
+
+        if hooks:
+            o["progress_hooks"] = [touched(h) for h in hooks]
+        else:
+            o["progress_hooks"] = [lambda _st, _last=last: _last.__setitem__(0, time.monotonic())]
+        hb = threading.Thread(target=beat, daemon=True)
+        hb.start()
         try:
             log(f"YouTube: пробую {label}…")
             with YoutubeDL(o) as y:
@@ -438,9 +498,11 @@ def yt_download(url, opts, log=print, mode="auto", stop_event=None):
             msg = str(ex)
             why = " (403/бот-проверка)" if any(k in msg.lower() for k in ("403", "forbidden", "sign in to confirm", "not a bot", "login_required")) else ""
             if i + 1 < len(modes):
-                log(f"YouTube: не вышло{why} — пробую {modes[i + 1][0]}…")
+                note(f"YouTube: {label} не сработал: {msg[:260]} — пробую {modes[i + 1][0]}…")
             else:
                 raise RuntimeError(f"YouTube: ошибка скачивания{why}: {msg[:400]}") from ex
+        finally:
+            done.set()
 
 
 def run(cmd, cwd=None):

@@ -609,6 +609,48 @@ class TextDialog(QDialog):
         lay.addLayout(row)
 
 
+class LogDialog(QDialog):
+    """Живой журнал фоновых действий с временем: скачивание, распознавание, ИИ, рендер."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Журнал действий")
+        self.resize(760, 500)
+        self.setModal(False)
+        lay = QVBoxLayout(self)
+        self.current = QLabel("Сейчас: —")
+        self.current.setWordWrap(True)
+        self.current.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
+                                   "border-radius:6px; padding:6px;")
+        lay.addWidget(self.current)
+        self.text = QPlainTextEdit(self)
+        self.text.setReadOnly(True)
+        self.text.setStyleSheet("font-size:12px;")
+        self.text.setMaximumBlockCount(2000)
+        lay.addWidget(self.text)
+        row = QHBoxLayout()
+        b_copy = QPushButton("Скопировать")
+        b_copy.setToolTip("Скопировать журнал в буфер обмена")
+        b_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
+        b_close = QPushButton("Закрыть")
+        b_close.clicked.connect(self.hide)
+        row.addWidget(b_copy)
+        row.addStretch(1)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+
+    def set_lines(self, lines):
+        self.text.setPlainText("\n".join(lines))
+        sb = self.text.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def set_current(self, msg):
+        self.current.setText("Сейчас: " + (msg or "—"))
+
+    def append_line(self, line):
+        self.text.appendPlainText(line)
+
+
 class CacheDialog(QDialog):
     """Размеры кэшей и очистка временных файлов без удаления настроек и моделей."""
 
@@ -706,7 +748,10 @@ class Main(QMainWindow):
         self.n = 0
         self.bus = Bus()
         self.bus.done.connect(lambda cb, r, e: cb(r, e))
-        self.bus.msg.connect(lambda m: self.status.setText(m))
+        self._log_lines = []
+        self._log_dialog = None
+        self._log_prog_t = 0.0
+        self.bus.msg.connect(self.on_msg)
         self.bus.stage.connect(self.on_stage)
         self.bus.prog.connect(self.on_prog)
         self.bus.thumb.connect(self.on_thumb)
@@ -749,6 +794,9 @@ class Main(QMainWindow):
         b_cache = QPushButton("🧹 Кэш")
         b_cache.setToolTip("Размеры кэшей и скачанных исходников, очистка временных файлов.")
         b_cache.clicked.connect(self.open_cache)
+        b_log = QPushButton("📜 Журнал")
+        b_log.setToolTip("Окно с журналом фоновых действий и временем: что качается, какие попытки, ошибки и этапы.")
+        b_log.clicked.connect(self.open_log)
         self.b_find = QPushButton("Найти моменты")
         self.b_find.setToolTip("Распознать речь и подобрать лучшие моменты.\n"
                                "С включённым «ИИ-подбор» нейросеть сама выберет сильные фрагменты, "
@@ -993,7 +1041,8 @@ class Main(QMainWindow):
 
         left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, b_dl),
                    box(QHBoxLayout, b_cookies, b_check),
-                   box(QHBoxLayout, b_cache, QLabel("YouTube:"), self.yt_mode),
+                   box(QHBoxLayout, b_cache, b_log),
+                   box(QHBoxLayout, QLabel("YouTube:"), self.yt_mode),
                    box(QHBoxLayout, QLabel("Скачать первые:"), self.yt_first),
                    box(QHBoxLayout, self.b_find, self.b_stop), self.stage,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
@@ -1037,6 +1086,47 @@ class Main(QMainWindow):
     # --- вспомогательное ---
     def yt_mode_key(self):
         return ("auto", "direct", "proxy")[max(0, self.yt_mode.currentIndex())]
+
+    @staticmethod
+    def _is_dl_progress(msg):
+        return msg.startswith("Скачиваю видео…") and "%" in msg
+
+    def on_msg(self, msg):
+        m = " ".join(str(msg).split())
+        if not m:
+            return
+        self.status.setText(m)
+        if self._log_dialog is not None:
+            self._log_dialog.set_current(m)
+        self.add_log(m)
+
+    def add_log(self, msg):
+        m = " ".join(str(msg).split())
+        if not m:
+            return
+        now = time.monotonic()
+        if self._is_dl_progress(m):
+            if now - self._log_prog_t < 3.0:
+                return
+            self._log_prog_t = now
+        line = f"[{time.strftime('%H:%M:%S')}] {m}"
+        self._log_lines.append(line)
+        if len(self._log_lines) > 2000:
+            del self._log_lines[:-2000]
+        if self._log_dialog is not None and self._log_dialog.isVisible():
+            self._log_dialog.append_line(line)
+
+    def open_log(self):
+        if self._log_dialog is None:
+            self._log_dialog = LogDialog(self)
+            self._log_dialog.set_lines(self._log_lines)
+        elif not self._log_dialog.isVisible():
+            self._log_dialog.set_lines(self._log_lines)
+        if self.status.text():
+            self._log_dialog.set_current(" ".join(self.status.text().split()))
+        self._log_dialog.show()
+        self._log_dialog.raise_()
+        self._log_dialog.activateWindow()
 
     def check_env(self):
         if self.busy:
@@ -1556,6 +1646,8 @@ class Main(QMainWindow):
         self.b_stop.setEnabled(True)
         self.set_busy(True)
         self.status.setText("Анализ видео, это может занять несколько минут…")
+        if core.detect(s)[0] == "url":
+            self.open_log()
         self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat,
                                      self.yt_first.value()), self.analyzed)
 
@@ -1588,19 +1680,25 @@ class Main(QMainWindow):
             if self._stage_i >= 0:                # замораживаем счётчик секунд этапа
                 self._stage_dur.setdefault(self._stage_i, time.time() - self._stage_t0)
             self._render_stage()
-            self.status.setText(f"⏹ {e}. Программа готова к новому запуску.")
+            msg = f"⏹ {e}. Программа готова к новому запуску."
+            self.status.setText(msg)
+            self.add_log(msg)
             return
         if e:
             self._stage_err = True
             self._render_stage()
-            self.status.setText(f"Ошибка: {str(e)[-300:]}")
+            msg = f"Ошибка: {str(e)[-600:]}"
+            self.status.setText(msg[-300:])
+            self.add_log(msg)
             return
         self.src, self.segs, self.clips = r
         self.player.setSource(QUrl.fromLocalFile(self.src))
         self.refill()
         self.update_overlay(self.player.position())
         if not self.segs:
-            self.status.setText("Речь не распознана (в видео нет речи) — ИИ подбирать нечего.")
+            msg = "Речь не распознана (в видео нет речи) — ИИ подбирать нечего."
+            self.status.setText(msg)
+            self.add_log(msg)
             QMessageBox.information(
                 self, "Речь не распознана",
                 "В видео нет речи — распознать нечего, ИИ подбирать не нужно.\n\n"
@@ -1608,13 +1706,17 @@ class Main(QMainWindow):
                 "  и нажмите «+ Клип с текущего места»;\n"
                 "• ИИ-подбор работает только на видео, где кто-то говорит.")
         elif not self.clips:
-            self.status.setText("Клипы не найдены. Добавляйте вручную кнопкой «+ Клип с текущего места».")
+            msg = "Клипы не найдены. Добавляйте вручную кнопкой «+ Клип с текущего места»."
+            self.status.setText(msg)
+            self.add_log(msg)
             QMessageBox.information(
                 self, "Клипы не найдены",
                 "Модель не нашла подходящих фрагментов.\n"
                 "Добавляйте клипы вручную кнопкой «+ Клип с текущего места».")
         else:
-            self.status.setText(f"Найдено клипов: {len(self.clips)}. Выберите клип в списке и правьте.")
+            msg = f"Найдено клипов: {len(self.clips)}. Выберите клип в списке и правьте."
+            self.status.setText(msg)
+            self.add_log(msg)
 
     # --- ИИ улучшает конкретный клип ---
     def improve(self):
