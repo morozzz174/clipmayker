@@ -62,6 +62,52 @@ MIN_FREE_DOWNLOAD_GB = 0.5     # минимум свободного места 
 MIN_FREE_RENDER_GB = 0.25      # минимум свободного места перед рендером
 DOWNLOADS_KEEP_DAYS = 7        # старше — автоудаление при следующем скачивании
 DOWNLOADS_MAX_GB = 3.0         # общий лимит папки загрузок
+
+
+class StopRequested(Exception):
+    """Пользователь нажал «Остановить» — операция должна быстро завершиться."""
+
+
+def check_stop_event(stop_event):
+    if stop_event is not None and stop_event.is_set():
+        raise StopRequested("Остановлено пользователем")
+
+
+def call_stoppable(fn, stop_event=None, poll=0.1):
+    """Выполнить fn, но не ждать дольше, чем нужно при нажатии «Остановить».
+
+    Сам сетевой запрос в фоновом потоке-демоне доживёт до своего timeout,
+    но интерфейс и рабочий поток освобождаются сразу и могут начать заново.
+    """
+    if stop_event is None:
+        return fn()
+    check_stop_event(stop_event)
+    box, done = {}, threading.Event()
+
+    def run():
+        try:
+            box["r"] = fn()
+        except BaseException as ex:
+            box["e"] = ex
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    while not done.wait(poll):
+        check_stop_event(stop_event)
+    if "e" in box:
+        raise box["e"]
+    check_stop_event(stop_event)
+    return box.get("r")
+
+
+def wait_stoppable(seconds, stop_event=None):
+    """Пауза между повторами, просыпается сразу при остановке."""
+    if stop_event is None:
+        time.sleep(seconds)
+        return
+    if stop_event.wait(max(0.0, seconds)):
+        raise StopRequested("Остановлено пользователем")
 YT_COOKIES = os.path.join(DATA_DIR, "cookies.txt")
 DENO_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "Deno")
 DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
@@ -333,7 +379,7 @@ def cleanup_stale_temp(max_age_hours=12):
     """Удалить старые недокачанные .part/.ytdl/.tmp из кэша и загрузок при запуске."""
     removed = freed = 0
     cutoff = time.time() - max_age_hours * 3600
-    for folder in (DL_DIR, TR_CACHE):
+    for folder in (DL_DIR, TR_CACHE, TTS_CACHE, AI_CACHE_DIR):
         if not os.path.isdir(folder):
             continue
         for name in os.listdir(folder):
@@ -897,7 +943,8 @@ AI_SYSTEM = ("Ты редактор коротких вертикальных в
              "Отвечаешь только JSON.")
 
 
-def ollama_chat(url, model, system, user, timeout=900):
+def ollama_chat(url, model, system, user, timeout=900, stop_event=None):
+    check_stop_event(stop_event)
     body = json.dumps({"model": model, "stream": False, "format": "json", "think": False,
                        "options": {"num_ctx": 8192, "temperature": 0.3},
                        "messages": [{"role": "system", "content": system},
@@ -905,8 +952,14 @@ def ollama_chat(url, model, system, user, timeout=900):
     req = urllib.request.Request(url.rstrip("/") + "/api/chat", data=body,
                                  headers={"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost без системного прокси
-    with opener.open(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))["message"]["content"]
+
+    def _call():
+        with opener.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))["message"]["content"]
+
+    out = call_stoppable(_call, stop_event)
+    check_stop_event(stop_event)
+    return out
 
 
 # --- настройки ИИ: провайдер, модель и ключ API ---
@@ -1386,7 +1439,8 @@ def check_environment(provider="", ollama_model="", speech_model="", yt_mode="au
     return "\n".join(lines)
 
 
-def openai_chat(url, host, label, model, system, user, api_key, timeout=300, parse=None):
+def openai_chat(url, host, label, model, system, user, api_key, timeout=300, parse=None,
+                stop_event=None):
     """Запрос к OpenAI-совместимому API (OpenRouter, Groq, Cohere и т.п.).
 
     parse — как достать текст из ответа (по умолчанию формат OpenAI:
@@ -1411,10 +1465,18 @@ def openai_chat(url, host, label, model, system, user, api_key, timeout=300, par
         headers["X-Title"] = "ClipMaker"
     req = urllib.request.Request(url, data=body, headers=headers)
     last = None
+    check_stop_event(stop_event)
+
+    def _request():
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+
     for att in range(1, 4):                      # 429/5xx — временные, повторяем
+        check_stop_event(stop_event)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                j = json.load(r)
+            j = call_stoppable(_request, stop_event)
+        except StopRequested:
+            raise
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:300]
             if e.code == 402:
@@ -1426,13 +1488,14 @@ def openai_chat(url, host, label, model, system, user, api_key, timeout=300, par
             last = RuntimeError(f"{label} вернул {e.code}: {detail}")
             if e.code not in (429, 500, 502, 503, 504):
                 raise last                        # ключ/модель/кредиты — повтор бессмысленен
-            time.sleep(4 * att)
+            wait_stoppable(4 * att, stop_event)
             continue
         except Exception as e:
             _AI_LAST[label] = f"нет связи: {str(e)[:120]}"
             last = RuntimeError(f"нет связи с {host}: {e}")
-            time.sleep(4 * att)
+            wait_stoppable(4 * att, stop_event)
             continue
+        check_stop_event(stop_event)
         out = (parse(j) or "").strip()
         if out:
             _AI_LAST.pop(label, None)             # ответ получен — ошибок нет
@@ -1441,18 +1504,20 @@ def openai_chat(url, host, label, model, system, user, api_key, timeout=300, par
                 clear_provider_cooldown(prov)
             return out
         last = RuntimeError(f"модель {model} вернула пустой ответ: {str(j)[:200]}")
-        time.sleep(2 * att)
+        wait_stoppable(2 * att, stop_event)
     raise last
 
 
-def openrouter_chat(model, system, user, api_key, timeout=300):
+def openrouter_chat(model, system, user, api_key, timeout=300, stop_event=None):
     """Запрос к API OpenRouter (формат OpenAI): https://openrouter.ai/docs"""
-    return openai_chat(API_URL, "openrouter.ai", "OpenRouter", model, system, user, api_key, timeout)
+    return openai_chat(API_URL, "openrouter.ai", "OpenRouter", model, system, user, api_key,
+                       timeout, stop_event=stop_event)
 
 
-def groq_chat(model, system, user, api_key, timeout=300):
+def groq_chat(model, system, user, api_key, timeout=300, stop_event=None):
     """Запрос к API Groq (OpenAI-совместимый): https://console.groq.com/docs"""
-    return openai_chat(GROQ_URL, "api.groq.com", "Groq", model, system, user, api_key, timeout)
+    return openai_chat(GROQ_URL, "api.groq.com", "Groq", model, system, user, api_key,
+                       timeout, stop_event=stop_event)
 
 
 def _cohere_text(j):
@@ -1461,13 +1526,13 @@ def _cohere_text(j):
     return "".join(c.get("text", "") for c in content if isinstance(c, dict)).strip()
 
 
-def cohere_chat(model, system, user, api_key, timeout=300):
+def cohere_chat(model, system, user, api_key, timeout=300, stop_event=None):
     """Запрос к API Cohere v2: https://docs.cohere.com/reference/chat"""
     return openai_chat(COHERE_URL, "api.cohere.com", "Cohere", model, system, user,
-                       api_key, timeout, parse=_cohere_text)
+                       api_key, timeout, parse=_cohere_text, stop_event=stop_event)
 
 
-def make_chat(provider, model, url="", key="", on_switch=None):
+def make_chat(provider, model, url="", key="", on_switch=None, stop_event=None):
     """Функция (system, user) -> ответ модели с автопереключением.
 
     Если выбранная модель недоступна (лимит, ключ, нет связи, Ollama выключена),
@@ -1488,15 +1553,16 @@ def make_chat(provider, model, url="", key="", on_switch=None):
 
     def _one(p, m, k, s, u):
         if p == PROV_OLLAMA:
-            return ollama_chat(ollama_url, m, s, u)
+            return ollama_chat(ollama_url, m, s, u, stop_event=stop_event)
         if p == PROV_API:
-            return openrouter_chat(m, s, u, k)
+            return openrouter_chat(m, s, u, k, stop_event=stop_event)
         if p == PROV_GROQ:
-            return groq_chat(m, s, u, k)
-        return cohere_chat(m, s, u, k)
+            return groq_chat(m, s, u, k, stop_event=stop_event)
+        return cohere_chat(m, s, u, k, stop_event=stop_event)
 
     def chat(s, u):
         errs, tried = [], set()
+        check_stop_event(stop_event)
 
         def next_available():
             for c in chain:
@@ -1523,12 +1589,17 @@ def make_chat(provider, model, url="", key="", on_switch=None):
             p, m, k = cur
             label = "Ollama" if p == PROV_OLLAMA else API_MODELS[p][3]
             try:
-                out = _one(p, m, k, s, u)
+                check_stop_event(stop_event)
+                out = call_stoppable(lambda: _one(p, m, k, s, u), stop_event)
+                check_stop_event(stop_event)
                 chat.last_provider, chat.last_label, chat.last_model = p, label, m
-                if tried and on_switch:              # переключились и заработало
+                if tried and on_switch and not (stop_event and stop_event.is_set()):
                     on_switch(f"✓ {label} ({m}) — работа продолжена на этой модели")
                 return out
+            except StopRequested:
+                raise
             except Exception as e:
+                check_stop_event(stop_event)
                 tried.add(p)
                 why = str(e).replace("\n", " ")[:160]
                 cd = provider_cooldown(p) if p != PROV_OLLAMA else None
@@ -1537,7 +1608,7 @@ def make_chat(provider, model, url="", key="", on_switch=None):
                 else:
                     errs.append(f"{label}: {why}")
                 nxt = next_available()
-                if nxt and on_switch:
+                if nxt and on_switch and not (stop_event and stop_event.is_set()):
                     nl = "Ollama" if nxt[0] == PROV_OLLAMA else API_MODELS[nxt[0]][3]
                     extra = (f"; {label} временно исключён"
                              if cd else "")
@@ -1691,8 +1762,9 @@ def _ai_cache_put(path, raw, requested, actual_label, actual_model):
         pass
 
 
-def _ai_ask(kind, user, model, url, log, chat=None, extra=None):
+def _ai_ask(kind, user, model, url, log, chat=None, extra=None, stop_event=None):
     """Запрос к ИИ с кэшем по модели/входу и записью в журнал реального провайдера."""
+    check_stop_event(stop_event)
     payload = {"user": user, "extra": extra or {}}
     path = _ai_cache_file(kind, payload, model, chat)
     cached = _ai_cache_get(path)
@@ -1702,22 +1774,29 @@ def _ai_ask(kind, user, model, url, log, chat=None, extra=None):
         log(f"ИИ ({kind}): ответ из кэша (тогда ответил {lab} / {mod}).")
         return cached["raw"]
     requested = _cache_requested(chat, model)
-    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    if chat is not None:
+        raw = call_stoppable(lambda: chat(AI_SYSTEM, user), stop_event)
+    else:
+        raw = ollama_chat(url, model, AI_SYSTEM, user, stop_event=stop_event)
+    check_stop_event(stop_event)
     if chat is not None:
         lab = getattr(chat, "last_label", None) or "?"
         mod = getattr(chat, "last_model", None) or model
     else:
         lab, mod = "Ollama", model
     log(f"ИИ ({kind}) ответил: {lab} / {mod}.")
-    _ai_cache_put(path, raw, requested, lab, mod)
+    if stop_event is None or not stop_event.is_set():
+        _ai_cache_put(path, raw, requested, lab, mod)
     return raw
 
 
-def ai_pick(segs, lo, hi, count, model, url, log, chat=None):
+def ai_pick(segs, lo, hi, count, model, url, log, chat=None, stop_event=None):
     """Подбор моментов моделью. chat — функция (system, user) -> ответ;
     если не передана, используется локальный Ollama (model, url)."""
     cands = []
+    check_stop_event(stop_event)
     for wi, win in enumerate(windows(segs), 1):
+        check_stop_event(stop_event)
         first, last = win[0][0], win[-1][0]
         log(f"ИИ анализирует часть {wi}…")
         text = "\n".join(line for _, line in win)
@@ -1731,8 +1810,11 @@ def ai_pick(segs, lo, hi, count, model, url, log, chat=None):
         try:
             raw = _ai_ask("подбор моментов", user, model, url, log, chat,
                           {"часть": wi, "первый": first, "последний": last,
-                           "count": count, "lo": lo, "hi": hi})
+                           "count": count, "lo": lo, "hi": hi}, stop_event=stop_event)
+            check_stop_event(stop_event)
             items = parse_clips(raw)
+        except StopRequested:
+            raise
         except Exception as e:
             log(f"  часть {wi} пропущена: {e}")
             continue
@@ -1761,7 +1843,7 @@ def ai_pick(segs, lo, hi, count, model, url, log, chat=None):
     return [(segs[a:b + 1], t, cap, tg) for _, a, b, t, cap, tg in chosen]
 
 
-def ai_improve(fragment, model, url, log, chat=None):
+def ai_improve(fragment, model, url, log, chat=None, stop_event=None):
     """ИИ улучшает клип: заголовок, текст поверх видео, хештеги, сценарий озвучки.
 
     fragment — реплики клипа [(t0, t1, text)]. Возвращает словарь с ключами
@@ -1777,7 +1859,7 @@ def ai_improve(fragment, model, url, log, chat=None):
             "первая фраза должна цеплять.\n"
             'Ответь JSON вида {"title":"...","caption":"...","tags":["...","..."],"voice":"..."}')
     log("ИИ придумывает заголовок, текст и сценарий…")
-    raw = _ai_ask("улучшение клипа", user, model, url, log, chat)
+    raw = _ai_ask("улучшение клипа", user, model, url, log, chat, stop_event=stop_event)
     d = parse_json(raw)
     tags = d.get("tags") or []
     if isinstance(tags, str):
@@ -1788,7 +1870,7 @@ def ai_improve(fragment, model, url, log, chat=None):
             "voice": str(d.get("voice") or "").strip()}
 
 
-def ai_review(fragment, model, url, log, chat=None):
+def ai_review(fragment, model, url, log, chat=None, stop_event=None):
     """Оценка клипа: держит внимание или слабый, что цепляет и как усилить.
 
     fragment — [(t0, t1, text, words)]. Возвращает dict с ключами
@@ -1805,7 +1887,7 @@ def ai_review(fragment, model, url, log, chat=None):
             "Все поля — по-русски, коротко и по делу.\n"
             'Ответь JSON вида {"score":8,"verdict":"...","good":"...","bad":"...","fix":"..."}')
     log("ИИ оценивает клип…")
-    raw = _ai_ask("оценка клипа", user, model, url, log, chat)
+    raw = _ai_ask("оценка клипа", user, model, url, log, chat, stop_event=stop_event)
     d = parse_json(raw)
     try:
         score = int(float(str(d.get("score")).strip().rstrip("/10")))
@@ -1818,7 +1900,7 @@ def ai_review(fragment, model, url, log, chat=None):
             "fix": str(d.get("fix") or "").strip()[:300]}
 
 
-def ai_series(fragment, model, url, log, chat=None):
+def ai_series(fragment, model, url, log, chat=None, stop_event=None):
     """Серия продолжений: 3 идеи следующих роликов с крючками.
 
     fragment — [(t0, t1, text, words)]. Возвращает список dict
@@ -1836,7 +1918,7 @@ def ai_series(fragment, model, url, log, chat=None):
             'Ответь JSON вида {"series":[{"title":"...","caption":"...",'
             '"hook":"...","idea":"..."}]}')
     log("ИИ придумывает серию продолжений…")
-    raw = _ai_ask("серия продолжений", user, model, url, log, chat)
+    raw = _ai_ask("серия продолжений", user, model, url, log, chat, stop_event=stop_event)
     d = parse_json(raw)
     arr = d.get("series") if isinstance(d, dict) else d
     out = []
@@ -1847,7 +1929,7 @@ def ai_series(fragment, model, url, log, chat=None):
     return out
 
 
-def ai_cover(fragment, model, url, log, chat=None):
+def ai_cover(fragment, model, url, log, chat=None, stop_event=None):
     """Текст для обложки ролика: крупная строка + короткая подпись.
 
     fragment — [(t0, t1, text, words)]. Возвращает dict {text, sub}
@@ -1862,7 +1944,7 @@ def ai_cover(fragment, model, url, log, chat=None):
             "Все поля — по-русски, без кавычек внутри значений.\n"
             'Ответь JSON вида {"text":"...","sub":"..."}')
     log("ИИ придумывает текст обложки…")
-    raw = _ai_ask("текст обложки", user, model, url, log, chat)
+    raw = _ai_ask("текст обложки", user, model, url, log, chat, stop_event=stop_event)
     d = parse_json(raw)
     return {"text": str(d.get("text") or "").strip()[:60],
             "sub": str(d.get("sub") or "").strip()[:80]}
@@ -1889,7 +1971,7 @@ def _words_fit(words, text, a, b):
     return out
 
 
-def ai_clean(segs, model, url, log, chat=None):
+def ai_clean(segs, model, url, log, chat=None, stop_event=None):
     """ИИ почистит субтитры: убирает «эээ», слова-паразиты, повторы, опечатки.
 
     segs — [(start, end, text, words)]. Тексты переписываются 1:1 (модель
@@ -1902,6 +1984,7 @@ def ai_clean(segs, model, url, log, chat=None):
     nudge = ("\nВнимание: строки должны отличаться от исходных — убери «эээ», «ну», "
              "«короче», повторы. Если вернёшь исходные строки, задание не выполнено.")
     for i in range(0, len(segs), win):
+        check_stop_event(stop_event)
         part = segs[i:i + win]
         numbered = "\n".join(f"{j + 1}. {s[2]}" for j, s in enumerate(part))
         base = (f"Расшифровка речи вертикального ролика (фразы по порядку):\n{numbered}\n\n"
@@ -1917,9 +2000,13 @@ def ai_clean(segs, model, url, log, chat=None):
                 log(f"ИИ чистит субтитры: фразы {i + 1}–{i + len(part)} из {len(segs)}…")
                 raw = _ai_ask("чистка субтитров", base + (nudge if attempt else ""),
                               model, url, log, chat,
-                              {"часть": i, "попытка": attempt, "всего": len(segs)})
+                              {"часть": i, "попытка": attempt, "всего": len(segs)},
+                              stop_event=stop_event)
+                check_stop_event(stop_event)
                 d = parse_json(raw)
                 arr = d if isinstance(d, list) else (d.get("lines") or [])
+            except StopRequested:
+                raise
             except Exception as e:
                 log(f"Окне фраз {i + 1}–{i + len(part)} не удалось ({e}) — оставляю как есть.")
             cand = [" ".join(str(arr[j]).replace("\r", " ").replace("\n", " ").split())
@@ -1957,12 +2044,14 @@ def hf_files(repo, endpoint):
     return [(s.rfilename, int(s.size or 0)) for s in info.siblings]
 
 
-def _fetch(url, dest, size, log, label, tries=15):
+def _fetch(url, dest, size, log, label, tries=15, stop_event=None):
     """Скачивание одного файла с резюме (Range), повторами и прогрессом в лог."""
     part = dest + ".part"
+    check_stop_event(stop_event)
     if os.path.exists(part) and os.path.getsize(part):
         log(f"  {label}: продолжаю с места обрыва ({os.path.getsize(part) // 1048576} МБ)")
     for attempt in range(1, tries + 1):
+        check_stop_event(stop_event)
         pos = os.path.getsize(part) if os.path.exists(part) else 0
         if size and pos >= size:
             break
@@ -1977,6 +2066,7 @@ def _fetch(url, dest, size, log, label, tries=15):
                 last = time.time()
                 with open(part, "ab" if pos else "wb") as f:
                     while True:
+                        check_stop_event(stop_event)
                         chunk = r.read(262144)
                         if not chunk:
                             break
@@ -1992,10 +2082,12 @@ def _fetch(url, dest, size, log, label, tries=15):
                 raise IOError(f"обрыв связи, получено {got} из {size} байт")
             os.replace(part, dest)
             return
+        except StopRequested:
+            raise
         except Exception as e:
             log(f"  {label}: попытка {attempt}/{tries} — {e}")
             if attempt < tries:
-                time.sleep(min(3 * attempt, 30))
+                wait_stoppable(min(3 * attempt, 30), stop_event)
     raise RuntimeError(f"не удалось скачать {label} ({url})")
 
 
@@ -2018,11 +2110,12 @@ def _model_complete(d):
     return True
 
 
-def ensure_model(name, log=print):
+def ensure_model(name, log=print, stop_event=None):
     """Гарантированно кладёт модель распознавания речи в MODEL_ROOT/<имя> и возвращает путь к ней.
 
     Работает без hf_xet (транспорт CAS отключён), умеет продолжать обрыв и переходить на зеркало.
     """
+    check_stop_event(stop_event)
     for cand in MODEL_CANDIDATES:
         if _model_complete(os.path.join(cand, name)):
             return os.path.join(cand, name)           # всё на месте — в сеть не ходим
@@ -2034,9 +2127,12 @@ def ensure_model(name, log=print):
 
     remote = None
     for ep in HF_ENDPOINTS:
+        check_stop_event(stop_event)
         try:
-            remote = hf_files(repo, ep)
+            remote = call_stoppable(lambda _ep=ep: hf_files(repo, _ep), stop_event)
             break
+        except StopRequested:
+            raise
         except Exception as e:
             log(f"Hugging Face ({ep}) недоступен: {e}")
     if remote is None:
@@ -2048,6 +2144,7 @@ def ensure_model(name, log=print):
 
     todo = [(fn, sz) for fn, sz in remote if not fn.startswith(".") and fn.lower() != "readme.md"]
     for fn, sz in todo:
+        check_stop_event(stop_event)
         path = os.path.join(dest, fn)
         if os.path.exists(path) and (not sz or os.path.getsize(path) == sz):
             continue
@@ -2055,10 +2152,14 @@ def ensure_model(name, log=print):
             log(f"Скачиваю {fn} ({sz / 1048576:.0f} МБ)…")
         last_err = None
         for ep in HF_ENDPOINTS:
+            check_stop_event(stop_event)
             try:
-                _fetch(f"{ep}/{repo}/resolve/main/{fn}", path, sz, log, fn)
+                _fetch(f"{ep}/{repo}/resolve/main/{fn}", path, sz, log, fn,
+                       stop_event=stop_event)
                 last_err = None
                 break
+            except StopRequested:
+                raise
             except Exception as e:
                 last_err = e
                 log(f"  {fn}: не вышло через {ep} — {e}")
@@ -2090,7 +2191,9 @@ def _save_json(path, data):
 
 def transcribe(path, model_name, log=print, checkpoint=None, stop_event=None):
     from faster_whisper import WhisperModel
-    d = ensure_model(model_name, log)
+    check_stop_event(stop_event)
+    d = ensure_model(model_name, log, stop_event=stop_event)
+    check_stop_event(stop_event)
     threads = speech_threads()
     ram = total_ram_gb()
     cap = f" — ограничено для {ram:.1f} ГБ ОЗУ" if 0 < ram <= 4.5 else ""
@@ -2109,6 +2212,7 @@ def transcribe(path, model_name, log=print, checkpoint=None, stop_event=None):
         except Exception:
             out, resume_at = [], 0.0
     model = WhisperModel(d, device="cpu", compute_type="int8", cpu_threads=threads)
+    check_stop_event(stop_event)
     if resume_at >= total > 0:
         return out
     audio_arg, kw = path, {}
@@ -2134,8 +2238,7 @@ def transcribe(path, model_name, log=print, checkpoint=None, stop_event=None):
     dirty = False
     try:
         for s in segs:
-            if stop_event and stop_event.is_set():
-                raise RuntimeError("Распознавание остановлено")
+            check_stop_event(stop_event)
             if resume_at > 0 and s.end <= resume_at + 0.05:
                 continue
             if s.text.strip():
@@ -2206,20 +2309,48 @@ def make_clip(src, group, out, wd, idx):
          "-c:a", "aac", "-b:a", "160k", out], cwd=wd)
 
 
-async def _tts_once(text, voice, mp3, srt_path):
+async def _tts_once(text, voice, mp3, srt_path, stop_event=None):
     import edge_tts
     sub = edge_tts.SubMaker()
-    with open(mp3, "wb") as f:
-        async for ch in edge_tts.Communicate(text, voice).stream():
-            if ch["type"] == "audio":
-                f.write(ch["data"])
-            elif ch["type"] in ("WordBoundary", "SentenceBoundary"):
-                sub.feed(ch)
+    stream = edge_tts.Communicate(text, voice).stream()
+    it = stream.__aiter__()
+    try:
+        with open(mp3, "wb") as f:
+            while True:
+                check_stop_event(stop_event)
+                task = asyncio.ensure_future(it.__anext__())
+                try:
+                    while not task.done():
+                        if stop_event is not None and stop_event.is_set():
+                            task.cancel()
+                            try:
+                                await task
+                            except BaseException:
+                                pass
+                            raise StopRequested("Остановлено пользователем")
+                        await asyncio.sleep(0.1)
+                    try:
+                        ch = task.result()
+                    except StopAsyncIteration:
+                        break
+                except asyncio.CancelledError as ex:
+                    raise StopRequested("Остановлено пользователем") from ex
+                if ch["type"] == "audio":
+                    f.write(ch["data"])
+                elif ch["type"] in ("WordBoundary", "SentenceBoundary"):
+                    sub.feed(ch)
+    finally:
+        close = getattr(it, "aclose", None)
+        if close is not None:
+            try:
+                await close()
+            except Exception:
+                pass
     with open(srt_path, "w", encoding="utf-8") as f:
         f.write(sub.get_srt())
 
 
-def tts(text, voice, mp3, srt_path, log=None):
+def tts(text, voice, mp3, srt_path, log=None, stop_event=None):
     """Озвучка текста (edge-tts) с кэшем и повторами.
 
     Сервис Microsoft иногда рвёт соединение (close code 1006 / rate limit) —
@@ -2227,6 +2358,7 @@ def tts(text, voice, mp3, srt_path, log=None):
     предпросмотре/сохранении один и тот же текст не запрашивался заново.
     """
     log = log or (lambda m: None)
+    check_stop_event(stop_event)
     key = hashlib.sha1(f"{voice}|{text}".encode("utf-8")).hexdigest()[:24]
     c_mp3, c_srt = os.path.join(TTS_CACHE, key + ".mp3"), os.path.join(TTS_CACHE, key + ".srt")
     if os.path.exists(c_mp3) and os.path.exists(c_srt) and os.path.getsize(c_mp3) > 500:
@@ -2237,19 +2369,38 @@ def tts(text, voice, mp3, srt_path, log=None):
         return
     last = None
     for attempt in range(1, 6):
+        check_stop_event(stop_event)
         try:
-            asyncio.run(_tts_once(text, voice, mp3, srt_path))
+            asyncio.run(_tts_once(text, voice, mp3, srt_path, stop_event=stop_event))
+            check_stop_event(stop_event)
             if not os.path.exists(mp3) or os.path.getsize(mp3) < 500:
                 raise IOError("сервер вернул пустой файл озвучки")
             os.makedirs(TTS_CACHE, exist_ok=True)
-            shutil.copyfile(mp3, c_mp3)
-            shutil.copyfile(srt_path, c_srt)
+            tmp_mp3, tmp_srt = c_mp3 + ".tmp", c_srt + ".tmp"
+            shutil.copyfile(mp3, tmp_mp3)
+            shutil.copyfile(srt_path, tmp_srt)
+            os.replace(tmp_mp3, c_mp3)
+            os.replace(tmp_srt, c_srt)
             return
+        except StopRequested:
+            for p in (mp3, srt_path, c_mp3 + ".tmp", c_srt + ".tmp"):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError:
+                    pass
+            raise
         except Exception as e:
             last = e
+            for p in (mp3, srt_path):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError:
+                    pass
             log(f"Озвучка: попытка {attempt}/5 — {e}")
             if attempt < 5:
-                time.sleep(min(3 * attempt, 15))
+                wait_stoppable(min(3 * attempt, 15), stop_event)
     raise RuntimeError(
         "Не удалось получить озвучку (edge-tts). Обычно это временная проблема "
         "на стороне сервиса или ограничение по IP: подождите несколько минут, "
@@ -2258,9 +2409,9 @@ def tts(text, voice, mp3, srt_path, log=None):
         f"Последняя ошибка: {last}")
 
 
-def make_text_video(text, voice, bg, out, wd, idx, log=None):
+def make_text_video(text, voice, bg, out, wd, idx, log=None, stop_event=None):
     mp3, srt = os.path.join(wd, f"v{idx}.mp3"), f"v{idx}.srt"
-    tts(text, voice, mp3, os.path.join(wd, srt), log)
+    tts(text, voice, mp3, os.path.join(wd, srt), log, stop_event=stop_event)
     dur = float(run([FFPROBE, "-v", "error", "-show_entries", "format=duration",
                      "-of", "csv=p=0", mp3]).strip())
     ext = os.path.splitext(bg)[1].lower() if bg else ""

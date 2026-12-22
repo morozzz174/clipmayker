@@ -3,6 +3,7 @@
 import glob
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -455,42 +456,103 @@ def draw_cover(path, text, sub, family, rgb):
     return path
 
 
-def run_ffmpeg(cmd, wd, dur=0.0, prog=None):
-    """core.run, но с процентами: prog(pct) вызывается по ходу рендера.
-
-    ffmpeg пишет прогресс в stdout (-progress pipe:1), логи — в stderr.
-    Без prog или без длительности — обычный синхронный запуск.
-    """
-    if not prog or dur <= 0:
+def run_ffmpeg(cmd, wd, dur=0.0, prog=None, stop_event=None):
+    """ffmpeg с процентами и остановкой: prog(pct) вызывается по ходу рендера."""
+    if stop_event is not None and stop_event.is_set():
+        raise Stopped("Остановлено пользователем")
+    if not prog and not stop_event:
         core.run(cmd, cwd=wd)
         return
     p = subprocess.Popen([cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]],
                          cwd=wd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, encoding="utf-8", errors="replace",
                          creationflags=getattr(core, "NOWIN", 0))
+    q = queue.Queue()
     err = []
-    threading.Thread(target=lambda: err.extend(p.stderr), daemon=True).start()
-    last = -1
-    for line in p.stdout:                       # out_time_us=1234567
-        line = line.strip()
-        if not line.startswith(("out_time_us=", "out_time_ms=")):
-            continue
+
+    def pump_out():
         try:
-            t = int(line.split("=", 1)[1]) / 1e6   # оба в микросекундах
-        except ValueError:
-            continue
-        pct = max(0, min(99, int(t * 100 / dur)))
-        if pct != last:
-            last = pct
-            prog(pct)
+            for line in p.stdout:
+                q.put(line)
+        finally:
+            q.put(None)
+
+    def pump_err():
+        try:
+            err.extend(p.stderr)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=pump_out, daemon=True)
+    t_err = threading.Thread(target=pump_err, daemon=True)
+    t_out.start()
+    t_err.start()
+    last = -1
+    stopped = False
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                stopped = True
+                break
+            try:
+                line = q.get(timeout=0.1)
+            except queue.Empty:
+                if p.poll() is not None:
+                    break
+                continue
+            if line is None:
+                break
+            line = line.strip()
+            if not dur or dur <= 0 or not line.startswith(("out_time_us=", "out_time_ms=")):
+                continue
+            try:
+                t = int(line.split("=", 1)[1]) / 1e6   # оба в микросекундах
+            except ValueError:
+                continue
+            pct = max(0, min(99, int(t * 100 / dur)))
+            if pct != last:
+                last = pct
+                if prog:
+                    prog(pct)
+    finally:
+        if stopped or p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                    p.wait(timeout=2)
+                except Exception:
+                    pass
+    if stopped:
+        raise Stopped("Рендер остановлен пользователем")
     p.wait()
+    t_err.join(timeout=1.0)
+    t_out.join(timeout=1.0)
     if p.returncode:
         raise RuntimeError("".join(err)[-1500:])
-    prog(100)
+    if prog:
+        prog(100)
+
+
+def _render_cleanup(out, wd, remove_out=True):
+    """Убрать частичный результат и временные файлы прерванного рендера."""
+    items = [os.path.join(wd, "voice.mp3"), os.path.join(wd, "voice.srt"),
+             os.path.join(wd, "s.srt"), os.path.join(wd, "s.ass"),
+             os.path.join(wd, "cap.srt")]
+    if remove_out:
+        items.append(out)
+    for p in items:
+        try:
+            if p and os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
 
 
 def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial",
-           color="&H00FFFFFF", prog=None, sub_scale=1.0):
+           color="&H00FFFFFF", prog=None, sub_scale=1.0, stop_event=None):
     """Собираем ролик 9:16 ровно с теми настройками, что видны в окне.
 
     font / color — шрифт и цвет текста (сверху и субтитры).
@@ -498,6 +560,8 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
     """
     # ffmpeg запускается с cwd=wd (там лежат s.srt/cap.srt), поэтому пути к
     # файлам обязаны быть полными — иначе относительный путь ломается.
+    if stop_event is not None and stop_event.is_set():
+        raise Stopped("Рендер остановлен пользователем")
     src, out, wd = os.path.abspath(src), os.path.abspath(out), os.path.abspath(wd)
     core.require_free_space(wd, core.MIN_FREE_RENDER_GB, "рендера ролика")
     core.require_free_space(os.path.dirname(out) or ".", core.MIN_FREE_RENDER_GB,
@@ -515,10 +579,19 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
         n += 1
     if c.voice.strip():
         mp3 = os.path.join(wd, "voice.mp3")
-        core.tts(c.voice, core.VOICES[voice_name], mp3, os.path.join(wd, "voice.srt"))
+        had_out = os.path.exists(out)
+        try:
+            core.tts(c.voice, core.VOICES[voice_name], mp3, os.path.join(wd, "voice.srt"),
+                     stop_event=stop_event)
+        except core.StopRequested:
+            _render_cleanup(out, wd, remove_out=not had_out)
+            raise Stopped("Озвучка остановлена пользователем") from None
         ins += ["-i", mp3]
         aud.append((n, 1.0))
         n += 1
+    if stop_event is not None and stop_event.is_set():
+        _render_cleanup(out, wd, remove_out=not os.path.exists(out))
+        raise Stopped("Рендер остановлен пользователем")
     sub = []
     for s in segs:
         a, b = s[0], s[1]
@@ -560,7 +633,11 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
     cmd += ["-t", f"{dur:.2f}", "-threads", str(core.video_threads()),
             "-c:v", "libx264", "-preset", "ultrafast" if fast else "veryfast",
             "-crf", "30" if fast else "21", "-pix_fmt", "yuv420p", out]
-    run_ffmpeg(cmd, wd, dur, prog)
+    try:
+        run_ffmpeg(cmd, wd, dur, prog, stop_event=stop_event)
+    except core.StopRequested:
+        _render_cleanup(out, wd)
+        raise Stopped("Рендер остановлен пользователем") from None
 
 
 class Bus(QObject):
@@ -572,7 +649,7 @@ class Bus(QObject):
     st = Signal()              # пересчитать индикатор готовности ИИ
 
 
-class Stopped(Exception):
+class Stopped(core.StopRequested):
     """Пользователь сам остановил работу кнопкой «Остановить»."""
 
 
@@ -881,8 +958,10 @@ class Main(QMainWindow):
                                "Может занять минуту-другую: сначала распознавание речи, потом ИИ.")
         self.b_find.clicked.connect(self.find)
         self.b_stop = QPushButton("⏹ Остановить")
-        self.b_stop.setToolTip("Прервать скачивание по ссылке и анализ.\n"
-                               "Программа не закроется: останется как есть, можно начать заново.")
+        self.b_stop.setToolTip("Прервать текущую длинную операцию: скачивание, распознавание речи,\n"
+                               "ИИ-подбор/чистку/улучшение/оценку/серию/обложку, озвучку,\n"
+                               "предпросмотр или сохранение (включая «Сохранить все…»).\n"
+                               "Программа не закроется: частичные файлы уберутся, можно начать заново.")
         self.b_stop.clicked.connect(self.stop_work)
         self.b_stop.setVisible(False)              # показываем, только пока что-то идёт
         self.stage = QLabel("")
@@ -1558,17 +1637,42 @@ class Main(QMainWindow):
 
     # --- остановка длинной работы (скачивание по ссылке, анализ) ---
     def stop_work(self):
-        """Прервать текущее скачивание/анализ, не закрывая программу."""
+        """Прервать текущую длинную операцию, не закрывая программу."""
         if not self.busy or not self._stoppable:
             return
         self._stop.set()
         self.b_stop.setEnabled(False)
         self.status.setText("Останавливаю…")
+        self.add_log("⏹ Запрошена остановка текущей операции…")
 
     def _check_stop(self):
         """Граница этапа: если попросили остановить — выходим из analyze()."""
         if self._stop.is_set():
             raise Stopped("Работа остановлена")
+
+    def _begin_stoppable(self):
+        """Начать длинную операцию с доступной кнопкой «Остановить»."""
+        self._stop.clear()
+        self._stoppable = True
+        self.b_stop.setVisible(True)
+        self.b_stop.setEnabled(True)
+        self.set_busy(True)
+
+    def _finish_stoppable(self):
+        """Закончить/прервать длинную операцию и вернуть кнопки."""
+        self._stoppable = False
+        self.b_stop.setVisible(False)
+        self.b_stop.setEnabled(True)
+        self.set_busy(False)
+
+    def _report_if_stopped(self, e, what):
+        if not (isinstance(e, core.StopRequested) or
+                (e is not None and self._stop.is_set())):
+            return False
+        msg = f"⏹ {what} остановлено. Программа готова к новому запуску."
+        self.status.setText(msg)
+        self.add_log(msg)
+        return True
 
     # --- трекер этапов: что уже сделано, что идёт сейчас ---
     def _stage_names(self):
@@ -2049,7 +2153,8 @@ class Main(QMainWindow):
         if use_ai:
             self._check_stop()
             try:
-                picks = core.ai_pick(segs, 25, 55, 6, model, "http://localhost:11434", self.bus.msg.emit, chat)
+                picks = core.ai_pick(segs, 25, 55, 6, model, "http://localhost:11434",
+                                     self.bus.msg.emit, chat, stop_event=self._stop)
             except Exception as e:
                 if self._stop.is_set():
                     raise Stopped("Работа остановлена") from e
@@ -2102,11 +2207,7 @@ class Main(QMainWindow):
             cfg[kfield] = self._keys.get(p, "")
         core.save_cfg(cfg)                     # ключи уходят в Windows Credential Manager
         chat = self.ai_chat(cfg)
-        self._stop.clear()
-        self._stoppable = True
-        self.b_stop.setVisible(True)
-        self.b_stop.setEnabled(True)
-        self.set_busy(True)
+        self._begin_stoppable()
         self.status.setText("Анализ видео, это может занять несколько минут…")
         is_url = core.detect(s)[0] == "url"
         self._pending_limit_sec = (float(self.yt_first.value()) * 60.0
@@ -2133,13 +2234,12 @@ class Main(QMainWindow):
 
         return core.make_chat(prov, self.model.text().strip(),
                               cfg.get("ollama_url", "http://localhost:11434"),
-                              self._keys.get(prov, ""), on_switch)
+                              self._keys.get(prov, ""), on_switch,
+                              stop_event=self._stop)
 
     def analyzed(self, r, e):
-        self._stoppable = False
-        self.b_stop.setVisible(False)
-        self.set_busy(False)
-        if isinstance(e, Stopped):
+        self._finish_stoppable()
+        if isinstance(e, core.StopRequested):
             # прерывание кнопкой — не ошибка: этап помечаем ⏹, дальше всё по новой
             self._stage_stop = True
             if self._stage_i >= 0:                # замораживаем счётчик секунд этапа
@@ -2203,13 +2303,16 @@ class Main(QMainWindow):
         url = core.load_cfg().get("ollama_url", "http://localhost:11434")
         frag = [s for s in self.segs if s[1] > c.start and s[0] < c.end] or self.segs
         had_voice = bool(self.voice.toPlainText().strip())
-        self.set_busy(True)
+        self._begin_stoppable()
         self.status.setText("ИИ придумывает заголовок, текст и сценарий…")
-        self.bg(lambda: core.ai_improve(frag, model, url, self.bus.msg.emit, chat),
+        self.bg(lambda: core.ai_improve(frag, model, url, self.bus.msg.emit, chat,
+                                        stop_event=self._stop),
                 lambda r, e: self.improved(r, e, had_voice))
 
     def improved(self, r, e, had_voice=False):
-        self.set_busy(False)
+        self._finish_stoppable()
+        if self._report_if_stopped(e, "ИИ-улучшение"):
+            return
         if e:
             self.status.setText(f"ИИ недоступен: {str(e)[-300:]}")
             return
@@ -2244,12 +2347,15 @@ class Main(QMainWindow):
         chat, model = self.ai_chat(), self.model.text().strip()
         url = core.load_cfg().get("ollama_url", "http://localhost:11434")
         segs = self.segs
-        self.set_busy(True)
+        self._begin_stoppable()
         self.status.setText("ИИ чистит субтитры…")
-        self.bg(lambda: core.ai_clean(segs, model, url, self.bus.msg.emit, chat), self.cleaned)
+        self.bg(lambda: core.ai_clean(segs, model, url, self.bus.msg.emit, chat,
+                                      stop_event=self._stop), self.cleaned)
 
     def cleaned(self, r, e):
-        self.set_busy(False)
+        self._finish_stoppable()
+        if self._report_if_stopped(e, "ИИ-чистка субтитров"):
+            return
         if e:
             self.status.setText(f"ИИ недоступен: {str(e)[-300:]}")
             return
@@ -2280,12 +2386,15 @@ class Main(QMainWindow):
         if not ctx:
             return
         frag, model, url, chat = ctx
-        self.set_busy(True)
+        self._begin_stoppable()
         self.status.setText("ИИ оценивает клип…")
-        self.bg(lambda: core.ai_review(frag, model, url, self.bus.msg.emit, chat), self.reviewed)
+        self.bg(lambda: core.ai_review(frag, model, url, self.bus.msg.emit, chat,
+                                       stop_event=self._stop), self.reviewed)
 
     def reviewed(self, r, e):
-        self.set_busy(False)
+        self._finish_stoppable()
+        if self._report_if_stopped(e, "ИИ-оценка"):
+            return
         if e:
             self.status.setText(f"ИИ недоступен: {str(e)[-300:]}")
             return
@@ -2304,12 +2413,15 @@ class Main(QMainWindow):
         if not ctx:
             return
         frag, model, url, chat = ctx
-        self.set_busy(True)
+        self._begin_stoppable()
         self.status.setText("ИИ придумывает серию продолжений…")
-        self.bg(lambda: core.ai_series(frag, model, url, self.bus.msg.emit, chat), self.series_done)
+        self.bg(lambda: core.ai_series(frag, model, url, self.bus.msg.emit, chat,
+                                       stop_event=self._stop), self.series_done)
 
     def series_done(self, r, e):
-        self.set_busy(False)
+        self._finish_stoppable()
+        if self._report_if_stopped(e, "ИИ-серия"):
+            return
         if e:
             self.status.setText(f"ИИ недоступен: {str(e)[-300:]}")
             return
@@ -2338,15 +2450,18 @@ class Main(QMainWindow):
             frag = [s for s in self.segs if s[1] > c.start and s[0] < c.end] or self.segs
             chat, model = self.ai_chat(), self.model.text().strip()
             url = core.load_cfg().get("ollama_url", "http://localhost:11434")
-            self.set_busy(True)
+            self._begin_stoppable()
             self.status.setText("ИИ придумывает текст обложки…")
-            self.bg(lambda: core.ai_cover(frag, model, url, self.bus.msg.emit, chat),
+            self.bg(lambda: core.ai_cover(frag, model, url, self.bus.msg.emit, chat,
+                                          stop_event=self._stop),
                     self.cover_done)
             return
         self.cover_text({"text": c.caption.strip() or c.title, "sub": ""})
 
     def cover_done(self, r, e):
-        self.set_busy(False)
+        self._finish_stoppable()
+        if self._report_if_stopped(e, "ИИ-обложка"):
+            return
         if e:
             self.status.setText(f"ИИ недоступен: {str(e)[-300:]} — беру текст клипа.")
         r = r or {}
@@ -2397,16 +2512,19 @@ class Main(QMainWindow):
         self.n += 1
         out, snap, vn = os.path.join(self.wd, f"pv{self.n}.mp4"), replace(c), self.vname.currentText()
         self.player.pause()
-        self.set_busy(True)
+        self._begin_stoppable()
         self.status.setText("Готовлю предпросмотр…")
         self.bg(lambda: render(self.src, snap, self.segs, out, self.wd, vn, 0.5, True,
                                self.font.currentText(), COLORS[self.color.currentText()],
                                prog=self.bus.prog.emit,
-                               sub_scale=self.sub_size.value() / 100.0) or out,
+                               sub_scale=self.sub_size.value() / 100.0,
+                               stop_event=self._stop) or out,
                 self.previewed)
 
     def previewed(self, r, e):
-        self.set_busy(False)
+        self._finish_stoppable()
+        if self._report_if_stopped(e, "Предпросмотр"):
+            return
         if e:
             self.status.setText(f"Ошибка: {str(e)[-300:]}")
             return
@@ -2418,23 +2536,28 @@ class Main(QMainWindow):
         vn, font = self.vname.currentText(), self.font.currentText()
         color = COLORS[self.color.currentText()]
         sub_scale = self.sub_size.value() / 100.0
-        self.set_busy(True)
+        self._begin_stoppable()
 
         def job():
             n = len(jobs)
             for k, (c, out) in enumerate(jobs, 1):
+                if self._stop.is_set():
+                    raise Stopped("Сохранение остановлено пользователем")
                 self.bus.msg.emit(f"Рендер {k}/{n}…")
                 # общий процент: клипы идут подряд, внутри клипа — свой прогресс ffmpeg
                 base, span = (k - 1) * 100 // n, max(1, 100 // n)
                 render(self.src, c, self.segs, out, self.wd, vn, font=font, color=color,
                        sub_scale=sub_scale,
-                       prog=lambda pct, b=base, s=span: self.bus.prog.emit(min(99, b + pct * s // 100)))
+                       prog=lambda pct, b=base, s=span: self.bus.prog.emit(min(99, b + pct * s // 100)),
+                       stop_event=self._stop)
             self.bus.prog.emit(100)
             return n
         self.bg(job, self.saved)
 
     def saved(self, r, e):
-        self.set_busy(False)
+        self._finish_stoppable()
+        if self._report_if_stopped(e, "Сохранение"):
+            return
         self.status.setText(f"Ошибка: {str(e)[-300:]}" if e else f"Готово, роликов: {r}.")
 
     def save(self):
