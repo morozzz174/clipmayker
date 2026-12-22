@@ -222,6 +222,30 @@ def ydl_opts(base=None):
     return opts
 
 
+def yt_range_opts(first_minutes):
+    """Настройки yt-dlp: скачать только первые N минут ролика (0 — целиком).
+
+    Для YouTube (DASH-фрагменты) yt-dlp качает только нужные фрагменты и
+    обрезает по времени, а не тянет весь исходник. На сайтах без range/
+    фрагментов может скачаться целиком — это ограничение самого сайта.
+    """
+    try:
+        seconds = int(round(float(first_minutes) * 60))
+    except (TypeError, ValueError):
+        return {}
+    if seconds <= 0:
+        return {}
+
+    def ranges(info, _ydl):
+        dur = info.get("duration")
+        end = float(seconds)
+        if dur and float(dur) > 0:
+            end = min(end, float(dur))
+        return [{"start_time": 0, "end_time": end}]
+
+    return {"download_ranges": ranges}
+
+
 def _url_download(url, dest, log=print):
     last = None
     headers = {"User-Agent": "ClipMaker/1.0"}

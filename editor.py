@@ -18,7 +18,7 @@ from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox,
                                QTabWidget, QVBoxLayout, QWidget)
 
 import app as core
@@ -835,6 +835,20 @@ class Main(QMainWindow):
                                 "· авто — сначала напрямую, при 403/бот-проверке через системный прокси;\n"
                                 "· напрямую — без прокси;\n"
                                 "· через прокси — использовать системный прокси Windows.")
+        self.yt_first = QSpinBox()
+        self.yt_first.setRange(0, 600)
+        self.yt_first.setSingleStep(5)
+        self.yt_first.setSuffix(" мин")
+        self.yt_first.setSpecialValueText("целиком")
+        try:
+            saved_first = int(round(float(cfg.get("yt_first_min", 0))))
+        except (TypeError, ValueError):
+            saved_first = 0
+        self.yt_first.setValue(max(0, min(600, saved_first)))
+        self.yt_first.setToolTip("Скачивать только первые N минут ролика.\n"
+                                 "«целиком» (0) — скачать весь исходник.\n"
+                                 "YouTube: лишние минуты не качаются и не распознаются.\n"
+                                 "На сайтах без поддержки диапазонов может скачаться целиком.")
         self.lst = QListWidget()
         self.lst.setIconSize(QSize(56, 100))     # миниатюра клипа 9:16 в пункте списка
         self.lst.setSpacing(4)
@@ -970,6 +984,7 @@ class Main(QMainWindow):
                     self.submode.currentTextChanged, self.track.toggled):
             sig.connect(self.push)
         self.sub_size.valueChanged.connect(self.on_sub_size)
+        self.yt_first.valueChanged.connect(self.on_yt_first)
         self.sp_s.valueChanged.connect(lambda _: self.span(False))
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
         # шрифт/цвет общие для всех клипов — перерисовываем текст на лету
@@ -979,6 +994,7 @@ class Main(QMainWindow):
         left = box(QVBoxLayout, steps, self.srcbox, box(QHBoxLayout, b_open, b_dl),
                    box(QHBoxLayout, b_cookies, b_check),
                    box(QHBoxLayout, b_cache, QLabel("YouTube:"), self.yt_mode),
+                   box(QHBoxLayout, QLabel("Скачать первые:"), self.yt_first),
                    box(QHBoxLayout, self.b_find, self.b_stop), self.stage,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
@@ -1320,6 +1336,14 @@ class Main(QMainWindow):
             self.player.setPosition(int(c.start * 1000))   # крутим клип по кругу
         self.update_overlay(ms)
 
+    def on_yt_first(self, *_):
+        try:
+            cfg = core.load_cfg()
+            cfg["yt_first_min"] = int(self.yt_first.value())
+            core.save_cfg(cfg)
+        except Exception:
+            pass
+
     def on_sub_size(self, *_):
         self.vstage.set_sub_scale(self.sub_size.value() / 100.0)
         self.update_overlay(self.player.position())
@@ -1431,19 +1455,23 @@ class Main(QMainWindow):
                 bus.prog.emit(100)
         return hook
 
-    def analyze(self, s, use_ai, model, chat=None):
+    def analyze(self, s, use_ai, model, chat=None, first_min=0):
         self._need_dl = False
         self.bus.stage.emit(0)                    # этап 1: источник (файл или скачивание)
         kind, data = core.detect(s)
         if kind == "url":
             self._need_dl = True
-            self.bus.msg.emit("Скачиваю видео…")
+            first_min = max(0, int(first_min or 0))
+            self.bus.msg.emit(f"Скачиваю первые {first_min} мин видео…" if first_min
+                              else "Скачиваю видео…")
             os.makedirs(core.DL_DIR, exist_ok=True)
             stamp = time.strftime("%Y%m%d_%H%M%S")
             prefix = os.path.join(core.DL_DIR, f"src_{stamp}_")
             opts = core.ydl_opts({"format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "quiet": True,
                                   "outtmpl": prefix + "%(title).60B.%(ext)s", "merge_output_format": "mp4",
                                   "progress_hooks": [self._dl_hook(self.bus, self._stop)]})
+            if first_min:
+                opts.update(core.yt_range_opts(first_min))
             try:
                 core.yt_download(data, opts, self.bus.msg.emit, self.yt_mode_key(), self._stop)
             except Exception as ex:
@@ -1515,7 +1543,8 @@ class Main(QMainWindow):
                    speech_model=self.wmodel.currentText(),
                    font_text=self.font.currentText(), text_color=self.color.currentText(),
                    sub_size=int(round(self.sub_size.value())),
-                   yt_mode=self.yt_mode_key())
+                   yt_mode=self.yt_mode_key(),
+                   yt_first_min=int(self.yt_first.value()))
         for p, (mfield, _d, kfield, _l, _u) in core.API_MODELS.items():
             cfg[mfield] = self._api_models.get(p, "")
             cfg[kfield] = self._keys.get(p, "")
@@ -1527,7 +1556,8 @@ class Main(QMainWindow):
         self.b_stop.setEnabled(True)
         self.set_busy(True)
         self.status.setText("Анализ видео, это может занять несколько минут…")
-        self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat), self.analyzed)
+        self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat,
+                                     self.yt_first.value()), self.analyzed)
 
     def ai_chat(self, cfg=None):
         """Чат-функция выбранного провайдера с автопереключением при отказе модели.
