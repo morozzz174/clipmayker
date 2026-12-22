@@ -52,6 +52,8 @@ DL_DIR = os.path.join(DATA_DIR, "downloads")      # скачанные из ин
 SESSION_PATH = os.path.join(DATA_DIR, "session.json")   # последний проект редактора
 SOURCES_PATH = os.path.join(DATA_DIR, "sources.json")   # URL + лимит минут → скачанный файл
 ROUTES_PATH = os.path.join(DATA_DIR, "yt_routes.json")  # хост → успешный маршрут direct/proxy
+AI_CACHE_DIR = os.path.join(DATA_DIR, "ai_cache")       # кэш ответов ИИ по модели и входу
+AI_COOLDOWN_PATH = os.path.join(DATA_DIR, "ai_cooldown.json")  # временно исключённые провайдеры
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 LOG_PATH = os.path.join(LOG_DIR, "clipmaker.log")
 LOG_MAX_BYTES = 1_500_000
@@ -804,6 +806,84 @@ PING_URL = {
 }
 # последняя ошибка по подписи провайдера — чтобы индикатор показал «лимит исчерпан»
 _AI_LAST = {}
+AI_COOLDOWN_SEC = 900          # после 403 провайдер временно не пробуется (15 мин)
+
+
+def _label_to_provider(label):
+    for p, (_mf, _d, _kf, lab, _u) in API_MODELS.items():
+        if lab == label:
+            return p
+    return None
+
+
+def _load_cooldowns():
+    try:
+        with open(AI_COOLDOWN_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_cooldowns(reg):
+    os.makedirs(os.path.dirname(AI_COOLDOWN_PATH) or ".", exist_ok=True)
+    tmp = AI_COOLDOWN_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(reg, f, ensure_ascii=False)
+    os.replace(tmp, AI_COOLDOWN_PATH)
+
+
+def provider_cooldown(provider):
+    """Активный cool-down провайдера: {until, left, reason} или None."""
+    if provider not in API_PROVIDERS:
+        return None
+    now = time.time()
+    reg = _load_cooldowns()
+    rec = reg.get(provider)
+    if not isinstance(rec, dict):
+        return None
+    try:
+        until = float(rec.get("until") or 0)
+    except (TypeError, ValueError):
+        until = 0.0
+    if until <= now:
+        reg.pop(provider, None)
+        try:
+            _save_cooldowns(reg)
+        except Exception:
+            pass
+        return None
+    return {"until": until, "left": max(1, int(until - now)),
+            "reason": str(rec.get("reason") or "")}
+
+
+def mark_provider_cooldown(provider_or_label, reason="HTTP 403", seconds=AI_COOLDOWN_SEC):
+    """Временно исключить провайдера из цепочки (после 403)."""
+    p = provider_or_label
+    if p not in API_PROVIDERS:
+        p = _label_to_provider(str(provider_or_label))
+    if p not in API_PROVIDERS:
+        return None
+    until = time.time() + max(1, int(seconds))
+    rec = {"until": until, "reason": str(reason or "")[:200],
+           "until_text": time.strftime("%H:%M:%S", time.localtime(until))}
+    try:
+        reg = _load_cooldowns()
+        reg[p] = rec
+        _save_cooldowns(reg)
+    except Exception:
+        pass
+    return rec
+
+
+def clear_provider_cooldown(provider):
+    try:
+        reg = _load_cooldowns()
+        if provider in reg:
+            reg.pop(provider, None)
+            _save_cooldowns(reg)
+    except Exception:
+        pass
 
 
 def _cred_types():
@@ -1197,6 +1277,8 @@ def openai_chat(url, host, label, model, system, user, api_key, timeout=300, par
                 detail += (" — исчерпан бесплатный лимит или нужен платёжный метод "
                            "у провайдера (подробности у провайдера)")
             _AI_LAST[label] = f"{e.code}: {detail[:120]}"   # для индикатора готовности
+            if e.code == 403:
+                mark_provider_cooldown(label, f"HTTP 403: {detail[:120]}")
             last = RuntimeError(f"{label} вернул {e.code}: {detail}")
             if e.code not in (429, 500, 502, 503, 504):
                 raise last                        # ключ/модель/кредиты — повтор бессмысленен
@@ -1210,6 +1292,9 @@ def openai_chat(url, host, label, model, system, user, api_key, timeout=300, par
         out = (parse(j) or "").strip()
         if out:
             _AI_LAST.pop(label, None)             # ответ получен — ошибок нет
+            prov = _label_to_provider(label)
+            if prov:
+                clear_provider_cooldown(prov)
             return out
         last = RuntimeError(f"модель {model} вернула пустой ответ: {str(j)[:200]}")
         time.sleep(2 * att)
@@ -1268,25 +1353,54 @@ def make_chat(provider, model, url="", key="", on_switch=None):
 
     def chat(s, u):
         errs, tried = [], set()
+
+        def next_available():
+            for c in chain:
+                if c[0] in tried:
+                    continue
+                if c[0] != PROV_OLLAMA:
+                    cd = provider_cooldown(c[0])
+                    if cd:
+                        tried.add(c[0])
+                        lab = API_MODELS[c[0]][3]
+                        left = max(1, cd["left"] // 60)
+                        errs.append(f"{lab}: временно исключён ({cd['reason']})")
+                        if on_switch:
+                            on_switch(f"⏸ {lab} временно исключён — {cd['reason']} "
+                                      f"(осталось ~{left} мин); пропускаю…")
+                        continue
+                return c
+            return None
+
         while True:
-            cur = next((c for c in chain if c[0] not in tried), None)
+            cur = next_available()
             if cur is None:
                 raise RuntimeError("Все модели недоступны:\n• " + "\n• ".join(errs))
             p, m, k = cur
             label = "Ollama" if p == PROV_OLLAMA else API_MODELS[p][3]
             try:
                 out = _one(p, m, k, s, u)
+                chat.last_provider, chat.last_label, chat.last_model = p, label, m
                 if tried and on_switch:              # переключились и заработало
                     on_switch(f"✓ {label} ({m}) — работа продолжена на этой модели")
                 return out
             except Exception as e:
                 tried.add(p)
                 why = str(e).replace("\n", " ")[:160]
-                errs.append(f"{label}: {why}")
-                nxt = next((c for c in chain if c[0] not in tried), None)
+                cd = provider_cooldown(p) if p != PROV_OLLAMA else None
+                if cd:
+                    errs.append(f"{label}: {why} (исключён на {max(1, cd['left'] // 60)} мин)")
+                else:
+                    errs.append(f"{label}: {why}")
+                nxt = next_available()
                 if nxt and on_switch:
                     nl = "Ollama" if nxt[0] == PROV_OLLAMA else API_MODELS[nxt[0]][3]
-                    on_switch(f"⚠ {label} недоступен ({why[:80]}) → пробую {nl}…")
+                    extra = (f"; {label} временно исключён"
+                             if cd else "")
+                    on_switch(f"⚠ {label} недоступен ({why[:80]}){extra} → пробую {nl}…")
+
+    chat.requested = (provider, model)
+    chat.last_provider, chat.last_label, chat.last_model = None, None, None
     return chat
 
 
@@ -1323,6 +1437,10 @@ def ai_status(provider, model="", url="", key=""):
     k = (key or "").strip() or load_api_key(provider)
     if not k:
         return ("err", f"Нет ключа {label} — вставьте его (получить: {kurl})")
+    cd = provider_cooldown(provider)
+    if cd:
+        until = time.strftime("%H:%M:%S", time.localtime(cd["until"]))
+        return ("warn", f"{label}: временно исключён до {until} ({cd['reason'][:100]})")
     last = _AI_LAST.get(label)
     if last:
         return ("warn", f"{label}: последняя ошибка — {last}")
@@ -1384,6 +1502,73 @@ def fit(segs, a, b, lo, hi):
     return (a, b) if lo * 0.6 <= d <= hi * 1.3 else None
 
 
+AI_CACHE_VERSION = 1
+
+
+def _cache_requested(chat, model):
+    if chat is not None:
+        r = getattr(chat, "requested", None)
+        if isinstance(r, tuple) and len(r) == 2:
+            return f"{r[0]}|{r[1]}"
+    return f"Ollama (локально)|{model}"
+
+
+def _ai_cache_file(kind, payload, model, chat):
+    raw = json.dumps({"v": AI_CACHE_VERSION, "kind": kind,
+                      "requested": _cache_requested(chat, model),
+                      "model": model, "payload": payload},
+                     ensure_ascii=False, sort_keys=True, default=str)
+    key = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return os.path.join(AI_CACHE_DIR, key + ".json")
+
+
+def _ai_cache_get(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get("raw"), str) and d["raw"].strip():
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def _ai_cache_put(path, raw, requested, actual_label, actual_model):
+    try:
+        os.makedirs(AI_CACHE_DIR, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "raw": raw, "requested": requested,
+                       "actual_label": actual_label, "actual_model": actual_model},
+                      f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _ai_ask(kind, user, model, url, log, chat=None, extra=None):
+    """Запрос к ИИ с кэшем по модели/входу и записью в журнал реального провайдера."""
+    payload = {"user": user, "extra": extra or {}}
+    path = _ai_cache_file(kind, payload, model, chat)
+    cached = _ai_cache_get(path)
+    if cached:
+        lab = cached.get("actual_label") or "?"
+        mod = cached.get("actual_model") or model
+        log(f"ИИ ({kind}): ответ из кэша (тогда ответил {lab} / {mod}).")
+        return cached["raw"]
+    requested = _cache_requested(chat, model)
+    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    if chat is not None:
+        lab = getattr(chat, "last_label", None) or "?"
+        mod = getattr(chat, "last_model", None) or model
+    else:
+        lab, mod = "Ollama", model
+    log(f"ИИ ({kind}) ответил: {lab} / {mod}.")
+    _ai_cache_put(path, raw, requested, lab, mod)
+    return raw
+
+
 def ai_pick(segs, lo, hi, count, model, url, log, chat=None):
     """Подбор моментов моделью. chat — функция (system, user) -> ответ;
     если не передана, используется локальный Ollama (model, url)."""
@@ -1400,7 +1585,9 @@ def ai_pick(segs, lo, hi, count, model, url, log, chat=None):
                 'Ответь JSON вида {"clips":[{"start":номер,"end":номер,"score":от 1 до 10,'
                 '"title":"заголовок","caption":"текст поверх видео","tags":["хештег","ещё"]}]}')
         try:
-            raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+            raw = _ai_ask("подбор моментов", user, model, url, log, chat,
+                          {"часть": wi, "первый": first, "последний": last,
+                           "count": count, "lo": lo, "hi": hi})
             items = parse_clips(raw)
         except Exception as e:
             log(f"  часть {wi} пропущена: {e}")
@@ -1446,7 +1633,7 @@ def ai_improve(fragment, model, url, log, chat=None):
             "первая фраза должна цеплять.\n"
             'Ответь JSON вида {"title":"...","caption":"...","tags":["...","..."],"voice":"..."}')
     log("ИИ придумывает заголовок, текст и сценарий…")
-    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    raw = _ai_ask("улучшение клипа", user, model, url, log, chat)
     d = parse_json(raw)
     tags = d.get("tags") or []
     if isinstance(tags, str):
@@ -1474,7 +1661,7 @@ def ai_review(fragment, model, url, log, chat=None):
             "Все поля — по-русски, коротко и по делу.\n"
             'Ответь JSON вида {"score":8,"verdict":"...","good":"...","bad":"...","fix":"..."}')
     log("ИИ оценивает клип…")
-    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    raw = _ai_ask("оценка клипа", user, model, url, log, chat)
     d = parse_json(raw)
     try:
         score = int(float(str(d.get("score")).strip().rstrip("/10")))
@@ -1505,7 +1692,7 @@ def ai_series(fragment, model, url, log, chat=None):
             'Ответь JSON вида {"series":[{"title":"...","caption":"...",'
             '"hook":"...","idea":"..."}]}')
     log("ИИ придумывает серию продолжений…")
-    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    raw = _ai_ask("серия продолжений", user, model, url, log, chat)
     d = parse_json(raw)
     arr = d.get("series") if isinstance(d, dict) else d
     out = []
@@ -1531,7 +1718,7 @@ def ai_cover(fragment, model, url, log, chat=None):
             "Все поля — по-русски, без кавычек внутри значений.\n"
             'Ответь JSON вида {"text":"...","sub":"..."}')
     log("ИИ придумывает текст обложки…")
-    raw = chat(AI_SYSTEM, user) if chat else ollama_chat(url, model, AI_SYSTEM, user)
+    raw = _ai_ask("текст обложки", user, model, url, log, chat)
     d = parse_json(raw)
     return {"text": str(d.get("text") or "").strip()[:60],
             "sub": str(d.get("sub") or "").strip()[:80]}
@@ -1584,8 +1771,9 @@ def ai_clean(segs, model, url, log, chat=None):
             arr = []
             try:
                 log(f"ИИ чистит субтитры: фразы {i + 1}–{i + len(part)} из {len(segs)}…")
-                raw = chat(AI_SYSTEM, base + (nudge if attempt else "")) \
-                    if chat else ollama_chat(url, model, AI_SYSTEM, base + (nudge if attempt else ""))
+                raw = _ai_ask("чистка субтитров", base + (nudge if attempt else ""),
+                              model, url, log, chat,
+                              {"часть": i, "попытка": attempt, "всего": len(segs)})
                 d = parse_json(raw)
                 arr = d if isinstance(d, list) else (d.get("lines") or [])
             except Exception as e:
