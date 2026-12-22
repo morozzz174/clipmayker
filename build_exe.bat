@@ -14,6 +14,7 @@ pyinstaller --noconfirm --onefile --windowed --name ClipMaker ^
   --collect-all onnxruntime --collect-all edge_tts --collect-all yt_dlp app.py
 
 pyinstaller --noconfirm --onefile --windowed --name ClipMakerEditor ^
+  --icon "%~dp0icon.ico" --add-data "%~dp0icon.ico;." ^
   --collect-all faster_whisper --collect-all ctranslate2 --collect-all av ^
   --collect-all onnxruntime --collect-all edge_tts --collect-all yt_dlp editor.py
 

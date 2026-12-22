@@ -58,6 +58,10 @@ LOG_DIR = os.path.join(DATA_DIR, "logs")
 LOG_PATH = os.path.join(LOG_DIR, "clipmaker.log")
 LOG_MAX_BYTES = 1_500_000
 LOG_KEEP_FILES = 3
+MIN_FREE_DOWNLOAD_GB = 0.5     # минимум свободного места перед скачиванием
+MIN_FREE_RENDER_GB = 0.25      # минимум свободного места перед рендером
+DOWNLOADS_KEEP_DAYS = 7        # старше — автоудаление при следующем скачивании
+DOWNLOADS_MAX_GB = 3.0         # общий лимит папки загрузок
 YT_COOKIES = os.path.join(DATA_DIR, "cookies.txt")
 DENO_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "Deno")
 DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
@@ -181,9 +185,148 @@ def cache_info():
     """Размеры кэшей и скачанных исходников для экрана управления кэшем."""
     items = [("transcripts", "Кэш расшифровок", TR_CACHE),
              ("tts", "Кэш озвучки", TTS_CACHE),
+             ("ai_cache", "Кэш ответов ИИ", AI_CACHE_DIR),
              ("downloads", "Скачанные исходники", DL_DIR)]
     return [{"key": k, "title": title, "path": path,
              "size": dir_size(path), "count": _file_count(path)} for k, title, path in items]
+
+
+def free_space_gb(path=None):
+    """Свободно на диске (ГБ) для пути или его ближайшего существующего родителя."""
+    p = os.path.abspath(path or DATA_DIR)
+    while p and not os.path.exists(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    try:
+        return shutil.disk_usage(p or os.path.abspath(".")).free / (1024 ** 3)
+    except OSError:
+        return None
+
+
+def require_free_space(path, min_gb, what, log=None):
+    """Проверить свободное место до начала длинной операции; вернуть ГБ или None."""
+    free = free_space_gb(path)
+    if free is not None and free < float(min_gb):
+        msg = (f"Мало свободного места для {what}: свободно {free:.2f} ГБ, "
+               f"нужно не меньше {min_gb:.2f} ГБ. Освободите диск (кнопка «Кэш») и повторите.")
+        if log:
+            log("⚠ " + msg)
+        raise RuntimeError(msg)
+    return free
+
+
+def download_retention():
+    """Настройки автоочистки загрузок: (сколько дней хранить, лимит ГБ)."""
+    cfg = load_cfg()
+    try:
+        keep_days = max(0.0, float(cfg.get("downloads_keep_days", DOWNLOADS_KEEP_DAYS)))
+    except (TypeError, ValueError):
+        keep_days = float(DOWNLOADS_KEEP_DAYS)
+    try:
+        max_gb = max(0.0, float(cfg.get("downloads_max_gb", DOWNLOADS_MAX_GB)))
+    except (TypeError, ValueError):
+        max_gb = float(DOWNLOADS_MAX_GB)
+    return keep_days, max_gb
+
+
+def save_download_retention(keep_days, max_gb):
+    cfg = load_cfg()
+    cfg["downloads_keep_days"] = max(0.0, float(keep_days))
+    cfg["downloads_max_gb"] = max(0.0, float(max_gb))
+    save_cfg(cfg)
+
+
+def _session_source_path():
+    try:
+        with open(SESSION_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        src = d.get("src") if isinstance(d, dict) else ""
+        return os.path.abspath(src) if src else ""
+    except Exception:
+        return ""
+
+
+def _download_files():
+    """Скачанные (не временные) исходники: список словарей path/size/mtime."""
+    out = []
+    if not os.path.isdir(DL_DIR):
+        return out
+    for name in os.listdir(DL_DIR):
+        if name.lower().endswith((".part", ".ytdl", ".tmp")):
+            continue
+        p = os.path.join(DL_DIR, name)
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if os.path.isfile(p):
+            out.append({"path": p, "size": st.st_size, "mtime": st.st_mtime})
+    return out
+
+
+def prune_downloads(keep_days=None, max_gb=None, protected=(), log=None):
+    """Удалить старые/лишние скачанные исходники по возрасту и общему лимиту.
+
+    Защищены: текущий исходник проекта (session.json), переданные protected
+    и файлы, изменённые меньше часа назад. Возвращает (удалено, байт).
+    """
+    if keep_days is None or max_gb is None:
+        kd, mg = download_retention()
+        keep_days = kd if keep_days is None else keep_days
+        max_gb = mg if max_gb is None else max_gb
+    keep_days, max_gb = max(0.0, float(keep_days)), max(0.0, float(max_gb))
+    if keep_days <= 0 and max_gb <= 0:
+        return 0, 0
+    keep = {os.path.normcase(os.path.abspath(p)) for p in protected if p}
+    if _session_source_path():
+        keep.add(os.path.normcase(_session_source_path()))
+    now = time.time()
+    files = []
+    for e in _download_files():
+        norm = os.path.normcase(os.path.abspath(e["path"]))
+        if norm in keep or now - e["mtime"] < 3600:
+            continue
+        files.append(e)
+    files.sort(key=lambda e: e["mtime"])
+    removed = freed = 0
+
+    def _drop(e):
+        nonlocal removed, freed
+        try:
+            size = os.path.getsize(e["path"])
+            os.remove(e["path"])
+            removed += 1
+            freed += size
+            return size
+        except OSError:
+            return 0
+
+    if keep_days > 0:
+        cutoff = now - keep_days * 86400
+        rest = []
+        for e in files:
+            if e["mtime"] < cutoff and _drop(e):
+                continue
+            rest.append(e)
+        files = rest
+    if max_gb > 0:
+        total = sum(e["size"] for e in _download_files())
+        max_bytes = int(max_gb * 1024 ** 3)
+        for e in files:
+            if total <= max_bytes:
+                break
+            got = _drop(e)
+            total -= got
+    if removed:
+        msg = (f"🧹 Автоочистка загрузок: удалено старых исходников: {removed}, "
+               f"освобождено {fmt_size(freed)} (хранить {keep_days:g} дн., лимит {max_gb:g} ГБ).")
+        if log:
+            log(msg)
+        else:
+            log_to_file(msg)
+    return removed, freed
 
 
 def cleanup_stale_temp(max_age_hours=12):
@@ -209,8 +352,9 @@ def cleanup_stale_temp(max_age_hours=12):
 
 
 def clear_cache(kind):
-    """Очистить один из кэшей: transcripts / tts / downloads. Возвращает (файлов, байт)."""
-    paths = {"transcripts": [TR_CACHE], "tts": [TTS_CACHE], "downloads": [DL_DIR]}.get(kind, [])
+    """Очистить один из кэшей: transcripts / tts / ai_cache / downloads. Возвращает (файлов, байт)."""
+    paths = {"transcripts": [TR_CACHE], "tts": [TTS_CACHE],
+             "ai_cache": [AI_CACHE_DIR], "downloads": [DL_DIR]}.get(kind, [])
     removed = freed = 0
     for base in paths:
         if not os.path.isdir(base):

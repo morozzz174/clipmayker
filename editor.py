@@ -499,6 +499,9 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
     # ffmpeg запускается с cwd=wd (там лежат s.srt/cap.srt), поэтому пути к
     # файлам обязаны быть полными — иначе относительный путь ломается.
     src, out, wd = os.path.abspath(src), os.path.abspath(out), os.path.abspath(wd)
+    core.require_free_space(wd, core.MIN_FREE_RENDER_GB, "рендера ролика")
+    core.require_free_space(os.path.dirname(out) or ".", core.MIN_FREE_RENDER_GB,
+                            "сохранения ролика")
     music = os.path.abspath(c.music) if c.music.strip() else ""
     dur = c.end - c.start
     ins = ["-ss", f"{c.start:.2f}", "-t", f"{dur:.2f}", "-i", src]
@@ -667,8 +670,8 @@ class CacheDialog(QDialog):
         self.text.setStyleSheet("font-size:13px;")
         lay.addWidget(self.text)
         row1 = QHBoxLayout()
-        b_tmp = QPushButton("Очистить кэш расшифровок и озвучки")
-        b_tmp.setToolTip("Удалить сохранённые расшифровки и файлы озвучки. Видео, модели и настройки не тронутся.")
+        b_tmp = QPushButton("Очистить кэш расшифровок, озвучки и ИИ")
+        b_tmp.setToolTip("Удалить сохранённые расшифровки, файлы озвучки и ответы ИИ. Видео, модели и настройки не тронутся.")
         b_tmp.clicked.connect(self.clear_tmp)
         b_dl = QPushButton("Удалить скачанные исходники…")
         b_dl.setToolTip("Удалить исходные видео из папки загрузок. Их придётся скачать заново.")
@@ -676,6 +679,34 @@ class CacheDialog(QDialog):
         row1.addWidget(b_tmp)
         row1.addWidget(b_dl)
         lay.addLayout(row1)
+        row3 = QHBoxLayout()
+        row3.addWidget(QLabel("Хранить скачанные исходники, дней:"))
+        self.keep_days = QSpinBox()
+        self.keep_days.setRange(0, 365)
+        self.keep_days.setSpecialValueText("не удалять")
+        self.keep_days.setSuffix(" дн.")
+        row3.addWidget(self.keep_days)
+        row3.addWidget(QLabel("Лимит папки загрузок:"))
+        self.max_gb = QDoubleSpinBox()
+        self.max_gb.setRange(0.0, 200.0)
+        self.max_gb.setDecimals(1)
+        self.max_gb.setSingleStep(0.5)
+        self.max_gb.setSpecialValueText("без лимита")
+        self.max_gb.setSuffix(" ГБ")
+        row3.addWidget(self.max_gb)
+        b_save = QPushButton("Сохранить")
+        b_save.setToolTip("Сохранить правила автоочистки старых исходников при скачивании.")
+        b_save.clicked.connect(self.save_retention)
+        row3.addWidget(b_save)
+        row3.addStretch(1)
+        lay.addLayout(row3)
+        row4 = QHBoxLayout()
+        b_old = QPushButton("Удалить старые исходники…")
+        b_old.setToolTip("Удалить скачанные исходники старше срока хранения или сверх лимита. Текущий проект не тронется.")
+        b_old.clicked.connect(self.clear_old)
+        row4.addWidget(b_old)
+        row4.addStretch(1)
+        lay.addLayout(row4)
         row2 = QHBoxLayout()
         b_data = QPushButton("Открыть папку данных")
         b_data.clicked.connect(lambda: self._open(core.DATA_DIR))
@@ -688,6 +719,9 @@ class CacheDialog(QDialog):
         row2.addStretch(1)
         row2.addWidget(b_close)
         lay.addLayout(row2)
+        kd, mg = core.download_retention()
+        self.keep_days.setValue(int(round(kd)))
+        self.max_gb.setValue(mg)
         self.refresh()
 
     def _open(self, path):
@@ -707,8 +741,37 @@ class CacheDialog(QDialog):
         if part_count:
             lines.append(f"Недокачанных чекпоинтов распознавания: {part_count} — удаляются очисткой кэша расшифровок.")
         lines.append(f"\nВсего кэшей и загрузок: {core.fmt_size(total)}")
+        kd, mg = core.download_retention()
+        lines.append(f"Автоочистка при скачивании: хранить {kd:g} дн., лимит папки {mg:g} ГБ "
+                     "(0 — без ограничения; исходник текущего проекта не удаляется).")
         lines.append("Модели речи автоматически не удаляются — если они больше не нужны, удалите ненужные папки вручную.")
         self.text.setPlainText("\n".join(lines))
+
+    def save_retention(self):
+        try:
+            core.save_download_retention(self.keep_days.value(), self.max_gb.value())
+        except Exception as ex:
+            QMessageBox.warning(self, "Настройки", f"Не удалось сохранить настройки:\n{ex}")
+            return
+        self.refresh()
+
+    def clear_old(self):
+        kd, mg = self.keep_days.value(), self.max_gb.value()
+        if kd <= 0 and mg <= 0:
+            QMessageBox.information(self, "Старые исходники",
+                                    "Ограничения отключены: хранение без срока и без лимита размера.")
+            return
+        if QMessageBox.question(self, "Старые исходники",
+                                f"Удалить скачанные исходники старше {kd:g} дн. "
+                                f"или сверх лимита {mg:g} ГБ?\n"
+                                "Текущий проект и недавние файлы не тронутся.",
+                                QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) != QMessageBox.Yes:
+            return
+        removed, freed = core.prune_downloads(kd, mg)
+        self.refresh()
+        QMessageBox.information(self, "Старые исходники",
+                                f"Удалено исходников: {removed}, освобождено: {core.fmt_size(freed)}.")
 
     def _clear(self, keys, question):
         if QMessageBox.question(self, "Очистка", question, QMessageBox.Yes | QMessageBox.No,
@@ -723,8 +786,8 @@ class CacheDialog(QDialog):
         QMessageBox.information(self, "Очистка", f"Удалено файлов: {removed}, освобождено: {core.fmt_size(freed)}.")
 
     def clear_tmp(self):
-        self._clear(("transcripts", "tts"),
-                    "Очистить кэш расшифровок и озвучки?\nВидео, скачанные исходники, модели и настройки останутся.")
+        self._clear(("transcripts", "tts", "ai_cache"),
+                    "Очистить кэш расшифровок, озвучки и ответов ИИ?\nВидео, скачанные исходники, модели и настройки останутся.")
 
     def clear_dl(self):
         self._clear(("downloads",),
@@ -1924,6 +1987,10 @@ class Main(QMainWindow):
                 self._need_dl = True
                 self.bus.msg.emit(f"Скачиваю первые {first_min} мин видео…" if first_min
                                   else "Скачиваю видео…")
+                core.prune_downloads(protected=[getattr(self, "src", "")],
+                                     log=self.bus.msg.emit)
+                core.require_free_space(core.DL_DIR, core.MIN_FREE_DOWNLOAD_GB,
+                                        "скачивания видео", log=self.bus.msg.emit)
                 os.makedirs(core.DL_DIR, exist_ok=True)
                 stamp = time.strftime("%Y%m%d_%H%M%S")
                 prefix = os.path.join(core.DL_DIR, f"src_{stamp}_")
