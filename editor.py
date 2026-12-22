@@ -1,6 +1,7 @@
 """Редактор роликов 9:16: видно нарезку, можно менять границы, текст, озвучку и музыку.
 Запуск: python editor.py   (рядом должен лежать app.py)"""
 import glob
+import json
 import os
 import re
 import shutil
@@ -751,6 +752,11 @@ class Main(QMainWindow):
         self._log_lines = []
         self._log_dialog = None
         self._log_prog_t = 0.0
+        self._session_ready = False
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(700)
+        self._save_timer.timeout.connect(self.save_session)
         self.bus.msg.connect(self.on_msg)
         self.bus.stage.connect(self.on_stage)
         self.bus.prog.connect(self.on_prog)
@@ -1082,6 +1088,97 @@ class Main(QMainWindow):
         if not core.FFMPEG:
             self.status.setText("Не найден ffmpeg: winget install Gyan.FFmpeg (потом перезапустите).")
         self.refresh_ai_state()               # первый показ индикатора готовности модели
+        self._restore_session()
+        self._session_ready = True
+
+    # --- сохранение и восстановление последнего проекта ---
+    def schedule_save(self):
+        if getattr(self, "_session_ready", False):
+            self._save_timer.start()
+
+    def save_session(self):
+        if not getattr(self, "_session_ready", False):
+            return
+        try:
+            data = {
+                "version": 1,
+                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "src": self.src,
+                "source_input": self.srcbox.text().strip(),
+                "yt_first_min": int(self.yt_first.value()),
+                "speech_model": self.wmodel.currentText(),
+                "selected": max(-1, self.lst.currentRow()),
+                "segs": self.segs,
+                "clips": [dict(start=c.start, end=c.end, title=c.title, caption=c.caption,
+                               subs=c.subs, voice=c.voice, music=c.music, mvol=c.mvol,
+                               mute=c.mute, tags=c.tags, track=c.track, submode=c.submode)
+                          for c in self.clips],
+            }
+            os.makedirs(core.DATA_DIR, exist_ok=True)
+            tmp = core.SESSION_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, core.SESSION_PATH)
+        except Exception as ex:
+            self.add_log(f"Сессия не сохранена: {ex}")
+
+    def _restore_session(self):
+        if not os.path.isfile(core.SESSION_PATH):
+            return
+        try:
+            with open(core.SESSION_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+        except Exception as ex:
+            self.add_log(f"Не удалось прочитать прошлую сессию: {ex}")
+            return
+        src = str(data.get("src") or "")
+        src_input = str(data.get("source_input") or src).strip()
+        if not src or not os.path.isfile(src):
+            if src_input:
+                self.srcbox.setText(src_input)
+            msg = "Прошлый проект не восстановлен: исходный файл не найден."
+            self.status.setText(msg)
+            self.add_log(msg)
+            return
+        segs = []
+        for x in data.get("segs") or []:
+            try:
+                words = [[str(w[0]), float(w[1]), float(w[2])]
+                         for w in (x[3] if len(x) > 3 else []) if len(w) >= 3]
+                segs.append((float(x[0]), float(x[1]), str(x[2]), words))
+            except (TypeError, ValueError, IndexError):
+                continue
+        clips = []
+        for d in data.get("clips") or []:
+            try:
+                c = Clip(
+                    float(d["start"]), float(d["end"]),
+                    str(d.get("title", "")), str(d.get("caption", "")),
+                    bool(d.get("subs", True)), str(d.get("voice", "")),
+                    str(d.get("music", "")), max(0.0, min(1.0, float(d.get("mvol", 0.3)))),
+                    bool(d.get("mute", False)), str(d.get("tags", "")),
+                    bool(d.get("track", True)),
+                    str(d.get("submode", "по фразам")))
+                if c.end > c.start:
+                    clips.append(c)
+            except (KeyError, TypeError, ValueError):
+                continue
+        self.src, self.segs, self.clips = src, segs, clips
+        self.srcbox.setText(src_input or src)
+        self.player.setSource(QUrl.fromLocalFile(src))
+        row = data.get("selected", 0)
+        try:
+            row = int(row)
+        except (TypeError, ValueError):
+            row = 0
+        row = max(0, min(row, len(clips) - 1)) if clips else 0
+        self.refill(row)
+        self.update_overlay(self.player.position())
+        msg = f"Сессия восстановлена: клипов {len(clips)}, фраз {len(segs)}."
+        self.status.setText(msg)
+        self.add_log(msg)
 
     # --- вспомогательное ---
     def yt_mode_key(self):
@@ -1412,6 +1509,7 @@ class Main(QMainWindow):
         c.tags, c.track = self.tags.text(), self.track.isChecked()
         self.lst.item(self.lst.currentRow()).setText(label(self.lst.currentRow(), c))
         self.update_overlay(self.player.position())
+        self.schedule_save()
 
     def span(self, end):
         self.push()
@@ -1484,12 +1582,14 @@ class Main(QMainWindow):
         end = min(s + 30, self.player.duration() / 1000) if self.player.duration() else s + 30
         self.clips.append(Clip(s, end))
         self.refill(len(self.clips) - 1)
+        self.schedule_save()
 
     def del_clip(self):
         i = self.lst.currentRow()
         if i >= 0:
             del self.clips[i]
             self.refill(min(i, len(self.clips) - 1))
+            self.schedule_save()
 
     def open_file(self):
         p, _ = QFileDialog.getOpenFileName(self, "Видео", "", "Видео (*.mp4 *.mov *.mkv *.avi *.webm *.m4v)")
@@ -1695,6 +1795,7 @@ class Main(QMainWindow):
         self.player.setSource(QUrl.fromLocalFile(self.src))
         self.refill()
         self.update_overlay(self.player.position())
+        self.schedule_save()
         if not self.segs:
             msg = "Речь не распознана (в видео нет речи) — ИИ подбирать нечего."
             self.status.setText(msg)
@@ -1785,6 +1886,7 @@ class Main(QMainWindow):
             return
         n = sum(1 for a, b in zip(self.segs, r) if a[2] != b[2])
         self.segs = r
+        self.schedule_save()
         self.status.setText(f"Субтитры почищены: изменено фраз {n} из {len(r)}. "
                             "Сделайте предпросмотр, чтобы увидеть результат.")
 
@@ -1976,6 +2078,11 @@ class Main(QMainWindow):
             self.run_save([(replace(c), os.path.join(d, f"{i + 1:02}_{fname(c.title)}.mp4")) for i, c in enumerate(self.clips)])
 
     def closeEvent(self, ev):
+        try:
+            self._save_timer.stop()
+            self.save_session()
+        except Exception:
+            pass
         self.player.stop()
         shutil.rmtree(self.wd, ignore_errors=True)
         super().closeEvent(ev)
