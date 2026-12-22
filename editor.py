@@ -13,7 +13,8 @@ import time
 from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QObject, QPointF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QImage, QKeySequence,
+                          QPainter, QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
@@ -745,6 +746,12 @@ class Main(QMainWindow):
             pass
         self.src, self.segs, self.clips = "", [], []
         self.loading = self.busy = False
+        self._undo_stack, self._redo_stack = [], []
+        self._undo_t, self._undo_row = 0.0, -1
+        self._source_limit_sec = 0.0
+        self._pending_limit_sec = 0.0
+        self._limit_warn_on = False
+        self.setAcceptDrops(True)
         self._stop = threading.Event()             # взводится кнопкой «Остановить»
         self._stoppable = False                    # либо идёт анализ (find), его и останавливаем
         self.n = 0
@@ -914,6 +921,23 @@ class Main(QMainWindow):
         b_add.clicked.connect(self.add_clip)
         b_del = QPushButton("Удалить клип")
         b_del.clicked.connect(self.del_clip)
+        b_snap_s = QPushButton("⇤ Начало к фразе")
+        b_snap_s.setToolTip("Поставить начало клипа на ближайшую границу начала фразы из расшифровки")
+        b_snap_s.clicked.connect(lambda: self.snap_to_phrase(False))
+        b_snap_e = QPushButton("Конец к фразе ⇥")
+        b_snap_e.setToolTip("Поставить конец клипа на ближайшую границу конца фразы из расшифровки")
+        b_snap_e.clicked.connect(lambda: self.snap_to_phrase(True))
+        self.b_undo = QPushButton("↩ Отмена")
+        self.b_undo.setToolTip("Отменить последнее изменение клипов (Ctrl+Z)")
+        self.b_undo.setEnabled(False)
+        self.b_undo.clicked.connect(self.undo)
+        self.b_redo = QPushButton("↪ Повтор")
+        self.b_redo.setToolTip("Повторить отменённое изменение клипов (Ctrl+Y или Ctrl+Shift+Z)")
+        self.b_redo.setEnabled(False)
+        self.b_redo.clicked.connect(self.redo)
+        b_last = QPushButton("📂 Последний")
+        b_last.setToolTip("Открыть последний сохранённый проект из session.json (текущие правки заменятся)")
+        b_last.clicked.connect(self.open_last_session)
 
         self.vstage = VideoStage()               # видео + живой текст поверх
         self.player, self.ao = QMediaPlayer(self), QAudioOutput(self)
@@ -1042,6 +1066,12 @@ class Main(QMainWindow):
         self.yt_first.valueChanged.connect(self.on_yt_first)
         self.sp_s.valueChanged.connect(lambda _: self.span(False))
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
+        self._shortcuts = []
+        for keys, fn in (("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo),
+                         ("Ctrl+Shift+Z", self.redo)):
+            sc = QShortcut(QKeySequence(keys), self)
+            sc.activated.connect(fn)
+            self._shortcuts.append(sc)
         # шрифт/цвет общие для всех клипов — перерисовываем текст на лету
         for sig in (self.font.currentTextChanged, self.color.currentTextChanged):
             sig.connect(lambda *_: self.update_overlay(self.player.position()))
@@ -1055,7 +1085,9 @@ class Main(QMainWindow):
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
                    box(QHBoxLayout, self.api_key), self.ai_state,
-                   self.lst, box(QHBoxLayout, b_add, b_del))
+                   self.lst, box(QHBoxLayout, b_add, b_del),
+                   box(QHBoxLayout, b_snap_s, b_snap_e),
+                   box(QHBoxLayout, self.b_undo, self.b_redo, b_last))
         mid = box(QVBoxLayout, self.vstage, self.slider, box(QHBoxLayout, b_play, b_s, b_e),
                   box(QHBoxLayout, QLabel("Начало"), self.sp_s, QLabel("Конец"), self.sp_e))
         # правая колонка — вкладки: текст, звук, видео; под ними общий статус и прогресс
@@ -1084,6 +1116,7 @@ class Main(QMainWindow):
         root.addLayout(right, 3)
         w = QWidget()
         w.setLayout(root)
+        w.setAcceptDrops(True)
         self.setCentralWidget(w)
         self._render_stage()
         if not core.FFMPEG:
@@ -1098,6 +1131,25 @@ class Main(QMainWindow):
         if getattr(self, "_session_ready", False):
             self._save_timer.start()
 
+    @staticmethod
+    def _clip_dict(c):
+        return dict(start=c.start, end=c.end, title=c.title, caption=c.caption,
+                    subs=c.subs, voice=c.voice, music=c.music, mvol=c.mvol,
+                    mute=c.mute, tags=c.tags, track=c.track, submode=c.submode)
+
+    @staticmethod
+    def _clip_from_dict(d):
+        c = Clip(
+            float(d["start"]), float(d["end"]),
+            str(d.get("title", "")), str(d.get("caption", "")),
+            bool(d.get("subs", True)), str(d.get("voice", "")),
+            str(d.get("music", "")), max(0.0, min(1.0, float(d.get("mvol", 0.3)))),
+            bool(d.get("mute", False)), str(d.get("tags", "")),
+            bool(d.get("track", True)), str(d.get("submode", "по фразам")))
+        if c.end <= c.start:
+            raise ValueError("пустой клип")
+        return c
+
     def save_session(self):
         if not getattr(self, "_session_ready", False):
             return
@@ -1109,12 +1161,10 @@ class Main(QMainWindow):
                 "source_input": self.srcbox.text().strip(),
                 "yt_first_min": int(self.yt_first.value()),
                 "speech_model": self.wmodel.currentText(),
+                "source_limit_sec": round(float(self._source_limit_sec), 3),
                 "selected": max(-1, self.lst.currentRow()),
                 "segs": self.segs,
-                "clips": [dict(start=c.start, end=c.end, title=c.title, caption=c.caption,
-                               subs=c.subs, voice=c.voice, music=c.music, mvol=c.mvol,
-                               mute=c.mute, tags=c.tags, track=c.track, submode=c.submode)
-                          for c in self.clips],
+                "clips": [self._clip_dict(c) for c in self.clips],
             }
             os.makedirs(core.DATA_DIR, exist_ok=True)
             tmp = core.SESSION_PATH + ".tmp"
@@ -1124,8 +1174,12 @@ class Main(QMainWindow):
         except Exception as ex:
             self.add_log(f"Сессия не сохранена: {ex}")
 
-    def _restore_session(self):
+    def _restore_session(self, manual=False):
         if not os.path.isfile(core.SESSION_PATH):
+            if manual:
+                msg = "Сохранённого проекта пока нет."
+                self.status.setText(msg)
+                self.add_log(msg)
             return
         try:
             with open(core.SESSION_PATH, encoding="utf-8") as f:
@@ -1155,20 +1209,15 @@ class Main(QMainWindow):
         clips = []
         for d in data.get("clips") or []:
             try:
-                c = Clip(
-                    float(d["start"]), float(d["end"]),
-                    str(d.get("title", "")), str(d.get("caption", "")),
-                    bool(d.get("subs", True)), str(d.get("voice", "")),
-                    str(d.get("music", "")), max(0.0, min(1.0, float(d.get("mvol", 0.3)))),
-                    bool(d.get("mute", False)), str(d.get("tags", "")),
-                    bool(d.get("track", True)),
-                    str(d.get("submode", "по фразам")))
-                if c.end > c.start:
-                    clips.append(c)
+                clips.append(self._clip_from_dict(d))
             except (KeyError, TypeError, ValueError):
                 continue
         self.src, self.segs, self.clips = src, segs, clips
         self.srcbox.setText(src_input or src)
+        try:
+            self._source_limit_sec = max(0.0, float(data.get("source_limit_sec") or 0.0))
+        except (TypeError, ValueError):
+            self._source_limit_sec = 0.0
         self.player.setSource(QUrl.fromLocalFile(src))
         row = data.get("selected", 0)
         try:
@@ -1176,11 +1225,142 @@ class Main(QMainWindow):
         except (TypeError, ValueError):
             row = 0
         row = max(0, min(row, len(clips) - 1)) if clips else 0
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._undo_t, self._undo_row = 0.0, -1
+        self._limit_warn_on = False
+        self._update_undo_buttons()
         self.refill(row)
         self.update_overlay(self.player.position())
         msg = f"Сессия восстановлена: клипов {len(clips)}, фраз {len(segs)}."
         self.status.setText(msg)
         self.add_log(msg)
+        self._check_limit_warning()
+
+    # --- отмена/повтор изменений клипов, предупреждение о лимите минут ---
+    def _snapshot_state(self):
+        return ([self._clip_dict(c) for c in self.clips], max(-1, self.lst.currentRow()))
+
+    def _update_undo_buttons(self):
+        if hasattr(self, "b_undo"):
+            busy = getattr(self, "busy", False)
+            self.b_undo.setEnabled(bool(self._undo_stack) and not busy)
+            self.b_redo.setEnabled(bool(self._redo_stack) and not busy)
+
+    def _push_undo(self):
+        snap = self._snapshot_state()
+        if self._undo_stack and self._undo_stack[-1] == snap:
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > 60:
+            del self._undo_stack[0]
+        self._redo_stack.clear()
+        self._update_undo_buttons()
+
+    def _apply_snapshot(self, snap):
+        clips_data, row = snap
+        self.loading = True
+        clips = []
+        for d in clips_data:
+            try:
+                clips.append(self._clip_from_dict(d))
+            except (KeyError, TypeError, ValueError):
+                continue
+        self.clips = clips
+        self.loading = False
+        try:
+            row = int(row)
+        except (TypeError, ValueError):
+            row = 0
+        row = max(0, min(row, len(clips) - 1)) if clips else 0
+        self.refill(row if clips else -1)
+        if clips:
+            self.select(row)
+        self.update_overlay(self.player.position())
+        self._undo_t, self._undo_row = 0.0, -1
+        self.schedule_save()
+        return self._check_limit_warning()
+
+    def undo(self):
+        if self.busy or not self._undo_stack:
+            return
+        cur = self._snapshot_state()
+        snap = self._undo_stack.pop()
+        self._redo_stack.append(cur)
+        warned = self._apply_snapshot(snap)
+        self._undo_row, self._undo_t = -1, 0.0
+        self._update_undo_buttons()
+        if not warned:
+            self.status.setText("Шаг отменён (Ctrl+Z — отменить, Ctrl+Y — повторить).")
+        self.add_log("Отменено последнее изменение клипов.")
+
+    def redo(self):
+        if self.busy or not self._redo_stack:
+            return
+        cur = self._snapshot_state()
+        snap = self._redo_stack.pop()
+        self._undo_stack.append(cur)
+        warned = self._apply_snapshot(snap)
+        self._undo_row, self._undo_t = -1, 0.0
+        self._update_undo_buttons()
+        if not warned:
+            self.status.setText("Повторено (Ctrl+Z — отменить, Ctrl+Y — повторить).")
+        self.add_log("Повторено изменение клипов.")
+
+    def _limit_warning_text(self):
+        lim = getattr(self, "_source_limit_sec", 0.0)
+        if lim <= 0:
+            return ""
+        for i, c in enumerate(self.clips):
+            if c.end > lim + 0.05:
+                return (f"Клип {i + 1} выходит за первые {lim / 60:g} мин скачанного "
+                        f"исходника (конец {c.end:.1f} с > {lim:.0f} с).")
+        return ""
+
+    def _check_limit_warning(self):
+        w = self._limit_warning_text()
+        if w:
+            self.status.setText("⚠ " + w)
+            if not self._limit_warn_on:
+                self._limit_warn_on = True
+                self.add_log("⚠ " + w)
+            return True
+        if self._limit_warn_on:
+            self._limit_warn_on = False
+            self.status.setText("Клип снова в пределах скачанных первых минут.")
+        return False
+
+    def open_last_session(self):
+        if self.busy:
+            self.status.setText("Дождитесь окончания текущей операции.")
+            return
+        if not os.path.isfile(core.SESSION_PATH):
+            self.status.setText("Сохранённого проекта пока нет — он появится после анализа или правок.")
+            return
+        if self.src or self.clips:
+            ans = QMessageBox.question(
+                self, "Открыть последний проект",
+                "Открыть последний сохранённый проект?\n"
+                "Текущие клипы и правки в окне будут заменены.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                return
+        self._save_timer.stop()
+        self._session_ready = False
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.src, self.segs, self.clips = "", [], []
+        self.srcbox.clear()
+        self._source_limit_sec = 0.0
+        self._limit_warn_on = False
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._undo_t, self._undo_row = 0.0, -1
+        self.refill(-1)
+        self._update_undo_buttons()
+        self.update_overlay(0)
+        self._session_ready = True
+        self._restore_session(manual=True)
 
     # --- вспомогательное ---
     def yt_mode_key(self):
@@ -1289,6 +1469,7 @@ class Main(QMainWindow):
         self.busy = v
         for b in self.btns:
             b.setEnabled(not v)
+        self._update_undo_buttons()
         self.pbar.setVisible(v)                  # проценты — только пока что-то идёт
         if v:
             self.pbar.setValue(0)
@@ -1504,15 +1685,56 @@ class Main(QMainWindow):
         c = self.cur()
         if self.loading or not c:
             return
+        vals = (round(self.sp_s.value(), 3), round(self.sp_e.value(), 3),
+                self.ttl.text(), self.caption.text(), self.subs.isChecked(),
+                self.submode.currentText(), self.voice.toPlainText(),
+                self.music.text().strip().strip('"'), round(self.mvol.value() / 100, 3),
+                self.mute.isChecked(), self.tags.text(), self.track.isChecked())
+        old = (round(c.start, 3), round(c.end, 3), c.title, c.caption, c.subs,
+               c.submode, c.voice, c.music, round(c.mvol, 3), c.mute, c.tags, c.track)
+        if vals == old:
+            return
+        row = max(-1, self.lst.currentRow())
+        now = time.monotonic()
+        if not (row == self._undo_row and now - self._undo_t < 0.8):
+            self._push_undo()
+        self._undo_row, self._undo_t = row, now
         c.start, c.end = self.sp_s.value(), self.sp_e.value()
         c.title, c.caption, c.subs = self.ttl.text(), self.caption.text(), self.subs.isChecked()
         c.submode = self.submode.currentText()
         c.voice, c.music = self.voice.toPlainText(), self.music.text().strip().strip('"')
         c.mvol, c.mute = self.mvol.value() / 100, self.mute.isChecked()
         c.tags, c.track = self.tags.text(), self.track.isChecked()
-        self.lst.item(self.lst.currentRow()).setText(label(self.lst.currentRow(), c))
+        it = self.lst.item(self.lst.currentRow())
+        if it is not None:
+            it.setText(label(self.lst.currentRow(), c))
         self.update_overlay(self.player.position())
         self.schedule_save()
+        self._check_limit_warning()
+
+    def snap_to_phrase(self, end):
+        c = self.cur()
+        if not c:
+            return
+        if not self.segs:
+            self.status.setText("Сначала нажмите «Найти моменты» — нужны фразы расшифровки.")
+            return
+        cur = self.sp_e.value() if end else self.sp_s.value()
+        if end:
+            cands = [float(s[1]) for s in self.segs if float(s[1]) > self.sp_s.value() + 0.05]
+            if not cands:
+                self.status.setText("Не нашёл подходящую границу фразы для конца клипа.")
+                return
+            best = min(cands, key=lambda v: abs(v - cur))
+            self.sp_e.setValue(best)
+        else:
+            cands = [float(s[0]) for s in self.segs if float(s[0]) < self.sp_e.value() - 0.05]
+            if not cands:
+                self.status.setText("Не нашёл подходящую границу фразы для начала клипа.")
+                return
+            best = min(cands, key=lambda v: abs(v - cur))
+            self.sp_s.setValue(best)
+        self.push()
 
     def span(self, end):
         self.push()
@@ -1583,22 +1805,59 @@ class Main(QMainWindow):
             return
         s = self.player.position() / 1000
         end = min(s + 30, self.player.duration() / 1000) if self.player.duration() else s + 30
+        self._push_undo()
+        self._undo_row, self._undo_t = -1, 0.0
         self.clips.append(Clip(s, end))
         self.refill(len(self.clips) - 1)
         self.schedule_save()
+        self._check_limit_warning()
 
     def del_clip(self):
         i = self.lst.currentRow()
         if i >= 0:
+            self._push_undo()
+            self._undo_row, self._undo_t = -1, 0.0
             del self.clips[i]
             self.refill(min(i, len(self.clips) - 1))
             self.schedule_save()
+            self._check_limit_warning()
 
     def open_file(self):
         p, _ = QFileDialog.getOpenFileName(self, "Видео", "", "Видео (*.mp4 *.mov *.mkv *.avi *.webm *.m4v)")
         if p:
             self.srcbox.setText(p)
             self.load_player(p)
+
+    def _drop_video_path(self, mime):
+        if not mime or not mime.hasUrls():
+            return ""
+        for u in mime.urls():
+            p = u.toLocalFile() if u.isLocalFile() else ""
+            if p and os.path.isfile(p) and os.path.splitext(p)[1].lower() in core.VIDEO_EXT:
+                return p
+        return ""
+
+    def dragEnterEvent(self, ev):
+        if self._drop_video_path(ev.mimeData()):
+            ev.acceptProposedAction()
+        else:
+            ev.ignore()
+
+    def dropEvent(self, ev):
+        p = self._drop_video_path(ev.mimeData())
+        if not p:
+            ev.ignore()
+            return
+        if self.busy:
+            self.status.setText("Дождитесь окончания текущей операции, потом перетащите видео.")
+            ev.ignore()
+            return
+        self.srcbox.setText(p)
+        self.load_player(p)
+        self.status.setText(f"Видео загружено перетаскиванием: {os.path.basename(p)}. "
+                            "Нажмите «Найти моменты».")
+        self.add_log(f"Видео загружено перетаскиванием: {p}")
+        ev.acceptProposedAction()
 
     def open_downloads(self):
         """Открыть папку со скачанными исходниками в Проводнике."""
@@ -1610,6 +1869,8 @@ class Main(QMainWindow):
         if not p or not os.path.isfile(p):
             return
         self.src = p
+        self._source_limit_sec = 0.0
+        self._limit_warn_on = False
         self.player.setSource(QUrl.fromLocalFile(p))
         self.update_overlay(self.player.position())
         self.status.setText("Видео загружено. Нажмите «Найти моменты», чтобы распознать речь.")
@@ -1780,7 +2041,10 @@ class Main(QMainWindow):
         self.b_stop.setEnabled(True)
         self.set_busy(True)
         self.status.setText("Анализ видео, это может занять несколько минут…")
-        if core.detect(s)[0] == "url":
+        is_url = core.detect(s)[0] == "url"
+        self._pending_limit_sec = (float(self.yt_first.value()) * 60.0
+                                   if is_url and self.yt_first.value() > 0 else 0.0)
+        if is_url:
             self.open_log()
         self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat,
                                      self.yt_first.value()), self.analyzed)
@@ -1826,6 +2090,12 @@ class Main(QMainWindow):
             self.add_log(msg)
             return
         self.src, self.segs, self.clips = r
+        self._source_limit_sec = self._pending_limit_sec
+        self._limit_warn_on = False
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._undo_t, self._undo_row = 0.0, -1
+        self._update_undo_buttons()
         self.player.setSource(QUrl.fromLocalFile(self.src))
         self.refill()
         self.update_overlay(self.player.position())
@@ -1852,6 +2122,7 @@ class Main(QMainWindow):
             msg = f"Найдено клипов: {len(self.clips)}. Выберите клип в списке и правьте."
             self.status.setText(msg)
             self.add_log(msg)
+        self._check_limit_warning()
 
     # --- ИИ улучшает конкретный клип ---
     def improve(self):
