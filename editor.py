@@ -544,6 +544,7 @@ class Bus(QObject):
     stage = Signal(int)        # 0 скачивание, 1 речь, 2 ИИ/нарезка, 3 готово
     prog = Signal(int)         # проценты текущей операции (рендер, скачивание)
     thumb = Signal(int, float, str)   # миниатюра: строка, start клипа, путь к картинке
+    st = Signal()              # пересчитать индикатор готовности ИИ
 
 
 class Stopped(Exception):
@@ -690,6 +691,7 @@ class Main(QMainWindow):
         self.bus.stage.connect(self.on_stage)
         self.bus.prog.connect(self.on_prog)
         self.bus.thumb.connect(self.on_thumb)
+        self.bus.st.connect(self.refresh_ai_state)
         self._thumb_cache = {}                     # (src, start) -> картинка миниатюры
         self._thumb_gen = 0                        # поколение задачи миниатюр
         self._stage_i, self._stage_t0, self._stage_dur, self._stage_err = -1, 0.0, {}, False
@@ -756,8 +758,9 @@ class Main(QMainWindow):
                                 "· Ollama — локально и бесплатно (нужна установленная Ollama + модель);\n"
                                 "· OpenRouter — бесплатные модели с дневным лимитом;\n"
                                 "· Groq — быстрый бесплатный API (gpt-oss и другие);\n"
-                                "· SambaNova — бесплатные модели 20 запросов/день;\n"
                                 "· Cohere — бесплатные модели command-a/command-r с лимитами.\n"
+                                "Если модель недоступна (лимит, ключ, Ollama выключена) — программа\n"
+                                "сама переключится: выбранная → Cohere → OpenRouter → Groq → Ollama.\n"
                                 f"На этом ПК рекомендуется: облачный API или лёгкая модель Ollama «{rec_ollama}».")
         self._shown_prov = cfg.get("provider", core.PROV_OLLAMA)
         if self._shown_prov not in (core.PROV_OLLAMA,) + core.API_PROVIDERS:
@@ -781,7 +784,19 @@ class Main(QMainWindow):
         self.api_key.setEchoMode(QLineEdit.Password)
         self._update_key_hints()
         self.api_key.setVisible(self._shown_prov in core.API_PROVIDERS)
+        # индикатор готовности модели: ● зелёный/жёлтый/красный + пояснение
+        self.ai_state = QLabel("")
+        self.ai_state.setWordWrap(True)
+        self.ai_state.setTextFormat(Qt.RichText)
+        self.ai_state.setStyleSheet("font-size:11px;")
+        self.ai_state.setToolTip("Проверка готовности выбранной модели:\n"
+                                 "зелёная — работает, жёлтая — есть нюанс (лимит, перегрузка),\n"
+                                 "красная — не готова (нет ключа, Ollama выключена, модель не установлена).\n"
+                                 "При отказе программа сама переключится на запасную модель.")
+        self._ai_state_gen = 0                      # поколение проверки (против гонок)
         self.ai_prov.currentTextChanged.connect(self.on_prov)
+        self.model.editingFinished.connect(self.refresh_ai_state)
+        self.api_key.editingFinished.connect(self.refresh_ai_state)
         self.wmodel = QComboBox()
         self.wmodel.addItems(["tiny", "base", "small", "medium"])
         rec = core.default_speech_model()
@@ -935,7 +950,7 @@ class Main(QMainWindow):
                    box(QHBoxLayout, self.b_find, self.b_stop), self.stage,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
-                   box(QHBoxLayout, self.api_key),
+                   box(QHBoxLayout, self.api_key), self.ai_state,
                    self.lst, box(QHBoxLayout, b_add, b_del))
         mid = box(QVBoxLayout, self.vstage, self.slider, box(QHBoxLayout, b_play, b_s, b_e),
                   box(QHBoxLayout, QLabel("Начало"), self.sp_s, QLabel("Конец"), self.sp_e))
@@ -967,6 +982,7 @@ class Main(QMainWindow):
         self._render_stage()
         if not core.FFMPEG:
             self.status.setText("Не найден ffmpeg: winget install Gyan.FFmpeg (потом перезапустите).")
+        self.refresh_ai_state()               # первый показ индикатора готовности модели
 
     # --- вспомогательное ---
     def yt_mode_key(self):
@@ -1036,6 +1052,8 @@ class Main(QMainWindow):
         self.pbar.setVisible(v)                  # проценты — только пока что-то идёт
         if v:
             self.pbar.setValue(0)
+        else:
+            self.bus.st.emit()                   # операция кончилась — пересчитать индикатор ИИ
 
     def on_prog(self, pct):
         """Проценты из ffmpeg/yt-dlp — на прогресс-бар внизу правой колонки."""
@@ -1144,6 +1162,39 @@ class Main(QMainWindow):
         if is_api:
             self.api_key.setText(self._keys.get(new, ""))
         self._update_key_hints()
+        self.refresh_ai_state()               # готовность модели — сразу при смене провайдера
+
+    # --- индикатор готовности модели (рядом с выбором провайдера) ---
+    def refresh_ai_state(self):
+        """Проверить готовность выбранной модели в фоне и покрасить ● в self.ai_state."""
+        prov = self.ai_prov.currentText()
+        model = self.model.text().strip()
+        key = self.api_key.text().strip() if prov in core.API_PROVIDERS else ""
+        url = core.load_cfg().get("ollama_url", "http://localhost:11434")
+        self._ai_state_gen += 1
+        gen = self._ai_state_gen
+        self.ai_state.setText('<span style="color:#8fa3bf">… проверяю готовность модели</span>')
+
+        def check():
+            return core.ai_status(prov, model, url, key)
+
+        def done(res, err):
+            if gen != self._ai_state_gen:     # уже запущена более новая проверка
+                return
+            if err is not None:
+                res = ("warn", f"не удалось проверить: {str(err)[:100]}")
+            self._set_ai_state(res)
+
+        self.bg(check, done)
+
+    def _set_ai_state(self, res):
+        """Покрасить индикатор: зелёный — готова, жёлтый — нюанс, красный — не работает."""
+        level, text = res or ("warn", "")
+        color = {"ok": "#4caf50", "warn": "#ffb300", "err": "#f44336"}.get(level, "#ffb300")
+        safe = (text or "").replace("&", "&amp;").replace("<", "&lt;")
+        self.ai_state.setText(
+            f'<span style="color:{color}; font-size:13px">●</span> '
+            f'<span style="color:#cfd8e3">{safe}</span>')
 
     def cur(self):
         i = self.lst.currentRow()
@@ -1433,15 +1484,23 @@ class Main(QMainWindow):
         self.bg(lambda: self.analyze(s, self.ai.isChecked(), self.model.text().strip(), chat), self.analyzed)
 
     def ai_chat(self, cfg=None):
-        """Чат-функция выбранного провайдера (None — Ollama, тогда адрес/модель берёт ai_pick)."""
+        """Чат-функция выбранного провайдера с автопереключением при отказе модели.
+
+        Цепочка: выбранная → Cohere → OpenRouter → Groq → Ollama последней;
+        о переключении сообщаем в статус и пересчитываем индикатор готовности.
+        """
         prov = self.ai_prov.currentText()
-        if prov not in core.API_PROVIDERS:
-            return None
-        self._keys[prov] = self.api_key.text().strip()
+        if prov in core.API_PROVIDERS:
+            self._keys[prov] = self.api_key.text().strip()
         cfg = cfg or core.load_cfg()
+
+        def on_switch(msg):
+            self.bus.msg.emit(msg)
+            self.bus.st.emit()
+
         return core.make_chat(prov, self.model.text().strip(),
                               cfg.get("ollama_url", "http://localhost:11434"),
-                              self._keys.get(prov, ""))
+                              self._keys.get(prov, ""), on_switch)
 
     def analyzed(self, r, e):
         self._stoppable = False
