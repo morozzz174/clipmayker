@@ -27,18 +27,25 @@ FONTS = ["Arial", "Arial Black", "Impact", "Verdana", "Trebuchet MS", "Segoe UI"
 COLORS = {"Белый": "&H00FFFFFF", "Жёлтый": "&H0000FFFF", "Оранжевый": "&H0000A5FF",
           "Голубой": "&H00FFFF00", "Зелёный": "&H0000FF00", "Розовый": "&H00FF00FF",
           "Чёрный": "&H00000000"}
-CAP_FONT_SIZE = 14          # текст сверху — чуть меньше субтитров
+CAP_FONT_SIZE = 11          # текст сверху — меньше субтитров
+CAP_MARGIN_V = 8            # меньше MarginV — выше к верхнему краю
+CAP_PREVIEW_RATIO = 0.038
+CAP_PREVIEW_MARGIN = 0.026
+SUB_PREVIEW_RATIO = 0.055
+SUB_PREVIEW_MARGIN = 0.045
+SUB_FONT_SIZE = 16
 
 
 def cap_style(font="Arial", color="&H00FFFFFF"):
     """Текст сверху: позиция задаётся тегом {\\an8} в тексте (см. render)."""
     return (f"FontName={font},FontSize={CAP_FONT_SIZE},Bold=1,Outline=2,"
-            f"Alignment=2,MarginV=45,PrimaryColour={color},OutlineColour=&H00000000")
+            f"Alignment=2,MarginV={CAP_MARGIN_V},PrimaryColour={color},OutlineColour=&H00000000")
 
 
-def sub_style(font="Arial", color="&H00FFFFFF"):
+def sub_style(font="Arial", color="&H00FFFFFF", scale=1.0):
     """Субтитры: по центру снизу."""
-    return (f"FontName={font},FontSize=16,Bold=1,PrimaryColour={color},"
+    size = max(8, int(round(SUB_FONT_SIZE * scale)))
+    return (f"FontName={font},FontSize={size},Bold=1,PrimaryColour={color},"
             f"OutlineColour=&H00000000,Outline=2,Shadow=1,Alignment=2,MarginV=45")
 
 
@@ -63,12 +70,14 @@ def ass_esc(s):
     return str(s).replace("{", "(").replace("}", ")").replace("\r", " ").replace("\n", "\\N")
 
 
-def write_ass(path, sub, font, color):
+def write_ass(path, sub, font, color, scale=1.0):
     """Субтитры по словам: событие на каждое слово, текущее подсвечено.
 
     sub — [(start, end, text, words)] уже в секундах клипа. Стиль записан
     в самом файле (PlayRes 540x960), force_style не нужен.
+    scale — размер субтитров относительно стандартного (1.0 = как раньше).
     """
+    ass_size = max(12, int(round(ASS_SIZE * scale)))
     hilite = HILITE_DARK if color == HILITE else HILITE
     ev = []
     for a, b, t, words in sub:
@@ -91,7 +100,7 @@ def write_ass(path, sub, font, color):
                 "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
                 "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
                 "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-                f"Style: Default,{font},{ASS_SIZE},{color},&H000000FF,&H00000000,"
+                f"Style: Default,{font},{ass_size},{color},&H000000FF,&H00000000,"
                 "&H7F000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,45,1\n\n"
                 "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
                 "MarginV, Effect, Text\n")
@@ -109,13 +118,13 @@ def ass_rgb(color):
         return 255, 255, 255
 
 
-def paint_tokens(p, width, height, tokens, rgb, family, ratio, pos="top", y0=None):
+def paint_tokens(p, width, height, tokens, rgb, family, ratio, pos="top", y0=None, pad=None):
     """Рисует слова с чёрной обводкой по центру — в превью и на обложке.
 
     tokens — [(слово, подсветить)]; ratio — размер шрифта долями высоты
     (в рендере 46-53 px на 960); pos «top»/«bottom» выбирает край, если
-    y0 не задан. Возвращает нижнюю границу текста (ею можно подогнать
-    подпись снизу).
+    y0 не задан. pad — отступ от края в пикселях (по умолчанию 4.5% высоты).
+    Возвращает нижнюю границу текста (ею можно подогнать подпись снизу).
     """
     if not tokens:
         return 0
@@ -137,7 +146,7 @@ def paint_tokens(p, width, height, tokens, rgb, family, ratio, pos="top", y0=Non
     if cur:
         lines.append(cur)
     lh = fm.height()
-    pad = max(6, int(height * 0.045))                  # MarginV=45 на 960
+    pad = max(6, int(height * 0.045)) if pad is None else max(6, int(pad))
     if y0 is None:
         total = lh * len(lines)
         y0 = pad if pos == "top" else max(pad, height - total - pad)
@@ -169,12 +178,17 @@ class OverlayText(QWidget):
     «bottom» — как субтитры. Рисует paint_tokens().
     """
 
-    def __init__(self, parent=None, pos="top", ratio=0.05):
+    def __init__(self, parent=None, pos="top", ratio=0.05, margin=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._tokens, self._rgb, self._pos, self._ratio = [], (255, 255, 255), pos, ratio
+        self._margin = margin
         self.family = "Arial"
         self.hide()
+
+    def set_ratio(self, ratio):
+        self._ratio = ratio
+        self.update()
 
     def set_tokens(self, tokens, rgb, family=None):
         if family:
@@ -188,8 +202,9 @@ class OverlayText(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        pad = self.height() * self._margin if self._margin is not None else None
         paint_tokens(p, self.width(), self.height(), self._tokens,
-                     self._rgb, self.family, self._ratio, self._pos)
+                     self._rgb, self.family, self._ratio, self._pos, pad=pad)
 
 
 class VideoStage(QWidget):
@@ -200,8 +215,11 @@ class VideoStage(QWidget):
         self.setMinimumSize(480, 270)
         self.setStyleSheet("background-color:#101820;")   # тёмная подложка, как в ролике
         self.vw = QVideoWidget(self)
-        self.cap = OverlayText(self, "top", 0.049)     # текст сверху (как {\an8})
-        self.sub = OverlayText(self, "bottom", 0.055)  # субтитры внизу
+        self.cap = OverlayText(self, "top", CAP_PREVIEW_RATIO, CAP_PREVIEW_MARGIN)   # текст сверху (как {\an8})
+        self.sub = OverlayText(self, "bottom", SUB_PREVIEW_RATIO, SUB_PREVIEW_MARGIN)  # субтитры внизу
+
+    def set_sub_scale(self, scale):
+        self.sub.set_ratio(SUB_PREVIEW_RATIO * scale)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -470,10 +488,11 @@ def run_ffmpeg(cmd, wd, dur=0.0, prog=None):
 
 
 def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial",
-           color="&H00FFFFFF", prog=None):
+           color="&H00FFFFFF", prog=None, sub_scale=1.0):
     """Собираем ролик 9:16 ровно с теми настройками, что видны в окне.
 
     font / color — шрифт и цвет текста (сверху и субтитры).
+    sub_scale — масштаб размера субтитров (1.0 = стандартный).
     """
     # ffmpeg запускается с cwd=wd (там лежат s.srt/cap.srt), поэтому пути к
     # файлам обязаны быть полными — иначе относительный путь ломается.
@@ -516,11 +535,11 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
     if c.subs and sub:
         if c.submode == "по словам" and any(s[3] for s in sub):
             # стиль запишем в сам файл: force_style перебил бы Fontsize
-            write_ass(os.path.join(wd, "s.ass"), sub, font, color)
+            write_ass(os.path.join(wd, "s.ass"), sub, font, color, sub_scale)
             vf += ",subtitles=s.ass"
         else:
             core.write_srt(os.path.join(wd, "s.srt"), [(a, b, t) for a, b, t, _ in sub])
-            vf += f",subtitles=s.srt:force_style='{sub_style(font, color)}'"
+            vf += f",subtitles=s.srt:force_style='{sub_style(font, color, sub_scale)}'"
     if c.caption.strip():
         vf += f",subtitles=cap.srt:force_style='{cap_style(font, color)}'"
     cmd = [core.FFMPEG, "-y", *ins, "-vf", vf]
@@ -870,6 +889,18 @@ class Main(QMainWindow):
                               "(чёрный и белый — с контурной обводкой, читаемо на любом фоне)")
         self.subs = QCheckBox("Субтитры из речи")
         self.subs.setToolTip("Красивые субтитры поверх видео, внизу по центру")
+        self.sub_size = QDoubleSpinBox()
+        self.sub_size.setDecimals(0)
+        self.sub_size.setRange(60, 160)
+        self.sub_size.setSingleStep(5)
+        self.sub_size.setSuffix(" %")
+        try:
+            saved_sub = int(round(float(cfg.get("sub_size", 100))))
+        except (TypeError, ValueError):
+            saved_sub = 100
+        self.sub_size.setValue(max(60, min(160, saved_sub)))
+        self.sub_size.setToolTip("Размер субтитров: 100% — стандартный.\n"
+                                 "Уменьшайте или увеличивайте под свой вкус — превью меняется сразу.")
         self.submode = QComboBox()
         self.submode.addItems(["по фразам", "по словам"])
         self.submode.setToolTip("По фразам — строка целиком.\n"
@@ -938,6 +969,7 @@ class Main(QMainWindow):
                     self.mvol.valueChanged, self.subs.toggled, self.mute.toggled,
                     self.submode.currentTextChanged, self.track.toggled):
             sig.connect(self.push)
+        self.sub_size.valueChanged.connect(self.on_sub_size)
         self.sp_s.valueChanged.connect(lambda _: self.span(False))
         self.sp_e.valueChanged.connect(lambda _: self.span(True))
         # шрифт/цвет общие для всех клипов — перерисовываем текст на лету
@@ -960,7 +992,9 @@ class Main(QMainWindow):
                     QLabel("Текст сверху"), self.caption,
                     QLabel("Хештеги (для описания)"), self.tags,
                     box(QHBoxLayout, QLabel("Шрифт"), self.font, QLabel("Цвет"), self.color),
-                    box(QHBoxLayout, self.subs, QLabel("режим:"), self.submode), b_clean,
+                    box(QHBoxLayout, self.subs, QLabel("режим:"), self.submode),
+                    box(QHBoxLayout, QLabel("Размер субтитров:"), self.sub_size),
+                    b_clean,
                     b_improve, b_review, b_series, b_cover)
         lay_s = box(QVBoxLayout, QLabel("Озвучка"), self.voice, self.vname,
                     QLabel("Музыка и громкость"),
@@ -1286,6 +1320,16 @@ class Main(QMainWindow):
             self.player.setPosition(int(c.start * 1000))   # крутим клип по кругу
         self.update_overlay(ms)
 
+    def on_sub_size(self, *_):
+        self.vstage.set_sub_scale(self.sub_size.value() / 100.0)
+        self.update_overlay(self.player.position())
+        try:
+            cfg = core.load_cfg()
+            cfg["sub_size"] = int(round(self.sub_size.value()))
+            core.save_cfg(cfg)
+        except Exception:
+            pass
+
     def update_overlay(self, ms):
         """Живое превью: текст сверху и субтитры поверх видео, как в рендере.
 
@@ -1296,6 +1340,7 @@ class Main(QMainWindow):
         c, t = self.cur(), ms / 1000.0
         col = ass_rgb(COLORS.get(self.color.currentText(), "&H00FFFFFF"))
         fam = self.font.currentText()
+        self.vstage.set_sub_scale(self.sub_size.value() / 100.0)
         inside = bool(c) and c.start <= t <= c.end
         cap = [(w_, False) for w_ in c.caption.split()] if inside and c.caption.strip() else []
         self.vstage.cap.set_tokens(cap, col, fam)
@@ -1469,6 +1514,7 @@ class Main(QMainWindow):
                    ai_enabled=self.ai.isChecked(),
                    speech_model=self.wmodel.currentText(),
                    font_text=self.font.currentText(), text_color=self.color.currentText(),
+                   sub_size=int(round(self.sub_size.value())),
                    yt_mode=self.yt_mode_key())
         for p, (mfield, _d, kfield, _l, _u) in core.API_MODELS.items():
             cfg[mfield] = self._api_models.get(p, "")
@@ -1749,7 +1795,8 @@ class Main(QMainWindow):
         self.status.setText("Готовлю предпросмотр…")
         self.bg(lambda: render(self.src, snap, self.segs, out, self.wd, vn, 0.5, True,
                                self.font.currentText(), COLORS[self.color.currentText()],
-                               prog=self.bus.prog.emit) or out,
+                               prog=self.bus.prog.emit,
+                               sub_scale=self.sub_size.value() / 100.0) or out,
                 self.previewed)
 
     def previewed(self, r, e):
@@ -1764,6 +1811,7 @@ class Main(QMainWindow):
     def run_save(self, jobs):
         vn, font = self.vname.currentText(), self.font.currentText()
         color = COLORS[self.color.currentText()]
+        sub_scale = self.sub_size.value() / 100.0
         self.set_busy(True)
 
         def job():
@@ -1773,6 +1821,7 @@ class Main(QMainWindow):
                 # общий процент: клипы идут подряд, внутри клипа — свой прогресс ffmpeg
                 base, span = (k - 1) * 100 // n, max(1, 100 // n)
                 render(self.src, c, self.segs, out, self.wd, vn, font=font, color=color,
+                       sub_scale=sub_scale,
                        prog=lambda pct, b=base, s=span: self.bus.prog.emit(min(99, b + pct * s // 100)))
             self.bus.prog.emit(100)
             return n
