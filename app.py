@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from urllib.parse import urlparse
 import tkinter as tk
 from tkinter import filedialog, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -50,8 +51,11 @@ TTS_CACHE = os.path.join(DATA_DIR, "tts")
 DL_DIR = os.path.join(DATA_DIR, "downloads")      # скачанные из интернета исходники
 SESSION_PATH = os.path.join(DATA_DIR, "session.json")   # последний проект редактора
 SOURCES_PATH = os.path.join(DATA_DIR, "sources.json")   # URL + лимит минут → скачанный файл
+ROUTES_PATH = os.path.join(DATA_DIR, "yt_routes.json")  # хост → успешный маршрут direct/proxy
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 LOG_PATH = os.path.join(LOG_DIR, "clipmaker.log")
+LOG_MAX_BYTES = 1_500_000
+LOG_KEEP_FILES = 3
 YT_COOKIES = os.path.join(DATA_DIR, "cookies.txt")
 DENO_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "Deno")
 DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
@@ -313,6 +317,81 @@ def remember_source(url, first_min, path):
         return False
 
 
+_LOG_LOCK = threading.Lock()
+
+
+def log_to_file(msg):
+    """Дописать строку в постоянный журнал с ротацией (для разбора после закрытия)."""
+    m = " ".join(str(msg or "").split())
+    if not m:
+        return
+    try:
+        with _LOG_LOCK:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            try:
+                if os.path.isfile(LOG_PATH) and os.path.getsize(LOG_PATH) >= LOG_MAX_BYTES:
+                    for i in range(LOG_KEEP_FILES - 1, 0, -1):
+                        src = f"{LOG_PATH}.{i}"
+                        dst = f"{LOG_PATH}.{i + 1}"
+                        if os.path.exists(src):
+                            os.replace(src, dst)
+                    os.replace(LOG_PATH, LOG_PATH + ".1")
+            except OSError:
+                pass
+            with open(LOG_PATH, "a", encoding="utf-8", errors="replace") as f:
+                f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {m}\n")
+    except OSError:
+        pass
+
+
+def _route_host(url):
+    try:
+        host = (urlparse(str(url)).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+        return "youtube.com"
+    return host or "default"
+
+
+def _load_routes():
+    try:
+        with open(ROUTES_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_routes(reg):
+    os.makedirs(os.path.dirname(ROUTES_PATH) or ".", exist_ok=True)
+    tmp = ROUTES_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(reg, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, ROUTES_PATH)
+
+
+def saved_download_route(url):
+    """Сохранённый успешный маршрут для хоста: \"direct\", \"proxy\" или None."""
+    r = _load_routes().get(_route_host(url))
+    return r if r in ("direct", "proxy") else None
+
+
+def remember_download_route(url, route):
+    """Запомнить успешный маршрут (direct/proxy) для хоста URL."""
+    if route not in ("direct", "proxy"):
+        return False
+    try:
+        reg = _load_routes()
+        reg[_route_host(url)] = route
+        _save_routes(reg)
+        return True
+    except Exception:
+        return False
+
+
 def _url_download(url, dest, log=print):
     last = None
     headers = {"User-Agent": "ClipMaker/1.0"}
@@ -509,12 +588,19 @@ def yt_download(url, opts, log=print, mode="auto", stop_event=None):
             log(f"Cookies не обновлены: {ex}")
     if os.path.isfile(YT_COOKIES):
         base.setdefault("cookiefile", YT_COOKIES)
+    host = _route_host(url)
+    saved = saved_download_route(url)
     if mode == "direct":
         modes = [("напрямую", "")]
     elif mode == "proxy":
         modes = [("через системный прокси", None)]
+    elif saved == "proxy":
+        modes = [("через системный прокси", None), ("напрямую", "")]
+        log(f"YouTube: авто — начинаю с сохранённого маршрута «через системный прокси» ({host}).")
     else:
         modes = [("напрямую", ""), ("через системный прокси", None)]
+        if saved == "direct":
+            log(f"YouTube: авто — начинаю с сохранённого маршрута «напрямую» ({host}).")
     for i, (label, proxy) in enumerate(modes):
         o = dict(base)
         if proxy is None:
@@ -558,6 +644,11 @@ def yt_download(url, opts, log=print, mode="auto", stop_event=None):
             log(f"YouTube: пробую {label}…")
             with YoutubeDL(o) as y:
                 y.download([url])
+            route = "proxy" if proxy is None else "direct"
+            prev = saved_download_route(url)
+            if remember_download_route(url, route) and prev != route:
+                note(f"YouTube: маршрут «{label}» сработал — запомнил для {host}; "
+                     f"следующий запуск начнёт с него.")
             return
         except Exception as ex:
             if type(ex).__name__ == "DownloadCancelled" or (stop_event and stop_event.is_set()):

@@ -1090,6 +1090,7 @@ class Main(QMainWindow):
         self.refresh_ai_state()               # первый показ индикатора готовности модели
         self._restore_session()
         self._session_ready = True
+        self.add_log(f"ClipMaker запущен; файл журнала: {core.LOG_PATH}")
 
     # --- сохранение и восстановление последнего проекта ---
     def schedule_save(self):
@@ -1210,6 +1211,7 @@ class Main(QMainWindow):
         self._log_lines.append(line)
         if len(self._log_lines) > 2000:
             del self._log_lines[:-2000]
+        core.log_to_file(m)
         if self._log_dialog is not None and self._log_dialog.isVisible():
             self._log_dialog.append_line(line)
 
@@ -1671,14 +1673,18 @@ class Main(QMainWindow):
                 try:
                     core.yt_download(data, opts, self.bus.msg.emit, self.yt_mode_key(), self._stop)
                 except Exception as ex:
-                    # остановка кнопкой приходит как DownloadCancelled — файл недокачан
-                    if self._stop.is_set() or type(ex).__name__ == "DownloadCancelled":
-                        for p in glob.glob(glob.escape(prefix) + "*"):
-                            try:
-                                os.remove(p)           # подчищаем .part, чтобы не мусорить
-                            except OSError:
-                                pass
+                    stopped = self._stop.is_set() or type(ex).__name__ == "DownloadCancelled"
+                    removed = 0
+                    for p in glob.glob(glob.escape(prefix) + "*"):
+                        try:
+                            os.remove(p)           # подчищаем .part и фрагменты
+                            removed += 1
+                        except OSError:
+                            pass
+                    if stopped:
                         raise Stopped("Скачивание остановлено") from ex
+                    if removed:
+                        self.bus.msg.emit(f"Удалены недокачанные файлы после ошибки: {removed}.")
                     raise
                 got = [p for p in glob.glob(glob.escape(prefix) + "*")
                        if not p.endswith(".part")]
