@@ -49,6 +49,7 @@ TR_CACHE = os.path.join(DATA_DIR, "transcripts")
 TTS_CACHE = os.path.join(DATA_DIR, "tts")
 DL_DIR = os.path.join(DATA_DIR, "downloads")      # скачанные из интернета исходники
 SESSION_PATH = os.path.join(DATA_DIR, "session.json")   # последний проект редактора
+SOURCES_PATH = os.path.join(DATA_DIR, "sources.json")   # URL + лимит минут → скачанный файл
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 LOG_PATH = os.path.join(LOG_DIR, "clipmaker.log")
 YT_COOKIES = os.path.join(DATA_DIR, "cookies.txt")
@@ -247,6 +248,69 @@ def yt_range_opts(first_minutes):
         return [{"start_time": 0, "end_time": end}]
 
     return {"download_ranges": ranges}
+
+
+def _source_key(url, first_min):
+    try:
+        m = max(0, int(round(float(first_min or 0))))
+    except (TypeError, ValueError):
+        m = 0
+    return f"{str(url or '').strip()}|{m}"
+
+
+def _load_sources():
+    try:
+        with open(SOURCES_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_sources(reg):
+    os.makedirs(os.path.dirname(SOURCES_PATH) or ".", exist_ok=True)
+    tmp = SOURCES_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(reg, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, SOURCES_PATH)
+
+
+def cached_source(url, first_min):
+    """Уже скачанный исходник для этой ссылки и лимита минут (или None)."""
+    key = _source_key(url, first_min)
+    reg = _load_sources()
+    rec = reg.get(key)
+    path = rec.get("path") if isinstance(rec, dict) else rec
+    try:
+        ok = bool(path) and os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        ok = False
+    if ok:
+        return str(path)
+    if key in reg:
+        reg.pop(key, None)
+        try:
+            _save_sources(reg)
+        except Exception:
+            pass
+    return None
+
+
+def remember_source(url, first_min, path):
+    """Запомнить успешно скачанный исходник для повторного использования."""
+    try:
+        if not path or not os.path.isfile(path) or os.path.getsize(path) <= 0:
+            return False
+        reg = _load_sources()
+        reg[_source_key(url, first_min)] = {
+            "path": os.path.abspath(path),
+            "size": os.path.getsize(path),
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _save_sources(reg)
+        return True
+    except Exception:
+        return False
 
 
 def _url_download(url, dest, log=print):

@@ -1650,33 +1650,46 @@ class Main(QMainWindow):
         self.bus.stage.emit(0)                    # этап 1: источник (файл или скачивание)
         kind, data = core.detect(s)
         if kind == "url":
-            self._need_dl = True
             first_min = max(0, int(first_min or 0))
-            self.bus.msg.emit(f"Скачиваю первые {first_min} мин видео…" if first_min
-                              else "Скачиваю видео…")
-            os.makedirs(core.DL_DIR, exist_ok=True)
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            prefix = os.path.join(core.DL_DIR, f"src_{stamp}_")
-            opts = core.ydl_opts({"format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "quiet": True,
-                                  "outtmpl": prefix + "%(title).60B.%(ext)s", "merge_output_format": "mp4",
-                                  "progress_hooks": [self._dl_hook(self.bus, self._stop)]})
-            if first_min:
-                opts.update(core.yt_range_opts(first_min))
-            try:
-                core.yt_download(data, opts, self.bus.msg.emit, self.yt_mode_key(), self._stop)
-            except Exception as ex:
-                # остановка кнопкой приходит как DownloadCancelled — файл недокачан
-                if self._stop.is_set() or type(ex).__name__ == "DownloadCancelled":
-                    for p in glob.glob(glob.escape(prefix) + "*"):
-                        try:
-                            os.remove(p)           # подчищаем .part, чтобы не мусорить
-                        except OSError:
-                            pass
-                    raise Stopped("Скачивание остановлено") from ex
-                raise
-            got = glob.glob(glob.escape(prefix) + "*")
-            data = got[0] if got else glob.glob(os.path.join(self.wd, "src.*"))[0]
-            self.bus.msg.emit(f"Исходник сохранён: {data}")
+            url = data
+            cached = core.cached_source(url, first_min)
+            if cached:
+                data = cached
+                self.bus.msg.emit(f"Использую уже скачанный исходник (кэш): {data}")
+            else:
+                self._need_dl = True
+                self.bus.msg.emit(f"Скачиваю первые {first_min} мин видео…" if first_min
+                                  else "Скачиваю видео…")
+                os.makedirs(core.DL_DIR, exist_ok=True)
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                prefix = os.path.join(core.DL_DIR, f"src_{stamp}_")
+                opts = core.ydl_opts({"format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "quiet": True,
+                                      "outtmpl": prefix + "%(title).60B.%(ext)s", "merge_output_format": "mp4",
+                                      "progress_hooks": [self._dl_hook(self.bus, self._stop)]})
+                if first_min:
+                    opts.update(core.yt_range_opts(first_min))
+                try:
+                    core.yt_download(data, opts, self.bus.msg.emit, self.yt_mode_key(), self._stop)
+                except Exception as ex:
+                    # остановка кнопкой приходит как DownloadCancelled — файл недокачан
+                    if self._stop.is_set() or type(ex).__name__ == "DownloadCancelled":
+                        for p in glob.glob(glob.escape(prefix) + "*"):
+                            try:
+                                os.remove(p)           # подчищаем .part, чтобы не мусорить
+                            except OSError:
+                                pass
+                        raise Stopped("Скачивание остановлено") from ex
+                    raise
+                got = [p for p in glob.glob(glob.escape(prefix) + "*")
+                       if not p.endswith(".part")]
+                if got:
+                    data = max(got, key=lambda p: os.path.getsize(p))
+                else:
+                    data = glob.glob(os.path.join(self.wd, "src.*"))[0]
+                if core.remember_source(url, first_min, data):
+                    self.bus.msg.emit(f"Исходник сохранён и запомнен для повторного использования: {data}")
+                else:
+                    self.bus.msg.emit(f"Исходник сохранён: {data}")
         elif kind != "video":
             raise RuntimeError("Нужна ссылка на видео или путь к видеофайлу.")
         self._check_stop()
