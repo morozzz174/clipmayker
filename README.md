@@ -46,6 +46,23 @@ start.bat            :: пакетная нарезка
 build_exe.bat        :: сборка dist\ClipMakerEditor.exe (необязательно)
 ```
 
+После установки удобнее всего запускать редактор **с ярлычка на рабочем столе**:
+двойной клик по **«Редактор роликов 9x16»** (иконка — тёмная плитка с кадром 9:16
+и ▶, та же, что у окна программы) открывает редактор сразу, без чёрных окон.
+В имени файла двоеточие запрещено, поэтому «9x16». Ярлычок создаётся командой
+ниже (иконка лежит в репозитории — `icon.ico`):
+
+```powershell
+$ws = New-Object -ComObject WScript.Shell
+$lnk = $ws.CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\Редактор роликов 9x16.lnk")
+$lnk.TargetPath = "C:\clipmayker\venv\Scripts\pythonw.exe"
+$lnk.Arguments = "editor.py"
+$lnk.WorkingDirectory = "C:\clipmayker"
+$lnk.IconLocation = "C:\clipmayker\icon.ico,0"
+$lnk.Description = "Редактор вертикальных роликов 9:16"
+$lnk.Save()
+```
+
 > **Про ffmpeg:** в репозитории его нет (вес больше лимита GitHub) —
 > `setup.bat` ставит его сам, либо скачайте сборку с https://www.gyan.dev/ffmpeg/builds/
 > и положите `ffmpeg.exe` + `ffprobe.exe` в папку проекта.

@@ -670,6 +670,9 @@ class Main(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Редактор роликов 9:16")
+        _ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
+        if os.path.isfile(_ico):
+            self.setWindowIcon(QIcon(_ico))        # та же иконка, что у ярлычка на рабочем столе
         self.resize(1400, 860)
         self.wd = tempfile.mkdtemp()
         try:
