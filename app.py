@@ -506,16 +506,41 @@ def ollama_chat(url, model, system, user, timeout=900):
 # --- настройки ИИ: провайдер, модель и ключ API ---
 # хранятся в %LOCALAPPDATA%\ClipMaker\config.json — вне репозитория, в git не попадают
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
-PROV_OLLAMA, PROV_API, PROV_GROQ = ("Ollama (локально)", "API (OpenRouter)",
-                                    "API (Groq)")
-API_PROVIDERS = (PROV_API, PROV_GROQ)
+PROV_OLLAMA, PROV_API, PROV_GROQ, PROV_SAMBANOVA, PROV_COHERE = (
+    "Ollama (локально)", "API (OpenRouter)", "API (Groq)",
+    "API (SambaNova)", "API (Cohere)")
+API_PROVIDERS = (PROV_API, PROV_GROQ, PROV_SAMBANOVA, PROV_COHERE)
 API_DEFAULT_MODEL = "openrouter/free"     # маршрутизатор: сам выбирает бесплатную модель
 GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
+SAMBA_DEFAULT_MODEL = "gpt-oss-120b"      # бесплатный тариф SambaNova: 20 запросов/день
+COHERE_DEFAULT_MODEL = "command-a-03-2025"
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+SAMBA_URL = "https://api.sambanova.ai/v1/chat/completions"
+COHERE_URL = "https://api.cohere.com/v2/chat"
 API_CRED_TARGET = "ClipMaker:OpenRouter"
 GROQ_CRED_TARGET = "ClipMaker:Groq"
-KEY_FIELDS = (("api_key", PROV_API, "OpenRouter"), ("groq_api_key", PROV_GROQ, "Groq"))
+# провайдер: (поле модели, модель по умолчанию, поле ключа, подпись, где взять ключ)
+API_MODELS = {
+    PROV_API: ("api_model", API_DEFAULT_MODEL, "api_key", "OpenRouter", "openrouter.ai/keys"),
+    PROV_GROQ: ("groq_model", GROQ_DEFAULT_MODEL, "groq_api_key", "Groq", "console.groq.com/keys"),
+    PROV_SAMBANOVA: ("sambanova_model", SAMBA_DEFAULT_MODEL, "sambanova_api_key",
+                     "SambaNova", "cloud.sambanova.ai/apis"),
+    PROV_COHERE: ("cohere_model", COHERE_DEFAULT_MODEL, "cohere_api_key",
+                  "Cohere", "dashboard.cohere.com/api-keys"),
+}
+KEY_FIELDS = tuple((kf, prov, label) for prov, (_mf, _d, kf, label, _u) in API_MODELS.items())
+CRED_TARGETS = {PROV_API: API_CRED_TARGET, PROV_GROQ: GROQ_CRED_TARGET,
+                PROV_SAMBANOVA: "ClipMaker:SambaNova", PROV_COHERE: "ClipMaker:Cohere"}
+KEY_HINTS = {
+    PROV_API: "Бесплатные модели: openrouter/free, z-ai/glm-5.3:free, google/gemma-4-31b-it:free",
+    PROV_GROQ: "Быстрый бесплатный API: openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.8-27b",
+    PROV_SAMBANOVA: "Бесплатный лимит: gpt-oss-120b и gemma-4-31B-it — 20 запросов в день.\n"
+                    "Если приходит 402 — свободный лимит исчерпан: подождите до конца дня\n"
+                    "или добавьте платёжный метод на cloud.sambanova.ai/plans/billing.",
+    PROV_COHERE: "Бесплатные модели: command-a-03-2025 (лучшая), command-r7b-12-2024 (быстрая), "
+                 "command-r-08-2024",
+}
 
 
 def _cred_types():
@@ -540,11 +565,11 @@ def _cred_types():
 
 
 def _key_target(provider=PROV_API):
-    return GROQ_CRED_TARGET if provider == PROV_GROQ else API_CRED_TARGET
+    return CRED_TARGETS.get(provider, API_CRED_TARGET)
 
 
 def _key_label(provider=PROV_API):
-    return "Groq" if provider == PROV_GROQ else "OpenRouter"
+    return API_MODELS.get(provider, (None, None, None, "OpenRouter", None))[3]
 
 
 def save_api_key(key, provider=PROV_API):
@@ -645,14 +670,17 @@ def save_cfg(cfg):
         pass
 
 
-def check_environment(provider="", api_model="", ollama_model="", speech_model="", yt_mode="auto",
-                      groq_model=""):
-    """Проверка окружения для кнопки «Проверка»: что готово, что мешает и что сделать."""
+def check_environment(provider="", ollama_model="", speech_model="", yt_mode="auto", **models):
+    """Проверка окружения для кнопки «Проверка»: что готово, что мешает и что сделать.
+
+    models — модели API-провайдеров по именам полей config.json
+    (api_model, groq_model, sambanova_model, cohere_model).
+    """
     cfg = load_cfg()
     prov = provider or cfg.get("provider", PROV_OLLAMA)
-    api_model = (api_model or cfg.get("api_model") or API_DEFAULT_MODEL).strip()
     ollama_model = (ollama_model or cfg.get("ollama_model") or default_ollama_model()).strip()
-    groq_model = (groq_model or cfg.get("groq_model") or GROQ_DEFAULT_MODEL).strip()
+    prov_models = {p: (((models.get(mfield) or "").strip()) or cfg.get(mfield) or default)
+                   for p, (mfield, default, _kf, _l, _u) in API_MODELS.items()}
     speech_model = (speech_model or cfg.get("speech_model") or default_speech_model()).strip()
     ram = total_ram_gb()
     rec_ollama = default_ollama_model()
@@ -801,7 +829,7 @@ def check_environment(provider="", api_model="", ollama_model="", speech_model="
             else:
                 warn(f"На этом ПК {ram:.1f} ГБ ОЗУ: локальный ИИ может работать медленно. Если что — API (OpenRouter) или модель «{rec_ollama}».")
     else:
-        selected = "Groq" if prov == PROV_GROQ else "OpenRouter"
+        selected = _key_label(prov)
         if tags is None:
             note(f"Ollama не запущена — не критично, выбран API ({selected}).")
         else:
@@ -816,7 +844,7 @@ def check_environment(provider="", api_model="", ollama_model="", speech_model="
         raw_plain = {p: str(raw.get(field) or "").strip() for field, p, _label in KEY_FIELDS}
     except Exception:
         pass
-    key_urls = {"OpenRouter": "openrouter.ai/keys", "Groq": "console.groq.com/keys"}
+    key_urls = {label: kurl for _mf, _d, _kf, label, kurl in API_MODELS.values()}
     for field, key_prov, label in KEY_FIELDS:
         stored = load_api_key(key_prov)
         plain = raw_plain.get(key_prov, "")
@@ -831,11 +859,18 @@ def check_environment(provider="", api_model="", ollama_model="", speech_model="
         else:
             note(f"Ключ {label} не задан — понадобится, если переключитесь на этого провайдера.")
 
-    if prov == PROV_GROQ:
-        ok(f"Провайдер ИИ: API (Groq), модель «{groq_model or 'не задана'}»")
-        note("Groq: бесплатный лимит запросов; при ошибке 429 подождите минуту или переключитесь на OpenRouter.")
-    elif prov == PROV_API:
-        ok(f"Провайдер ИИ: API (OpenRouter), модель «{api_model or 'не задана'}»")
+    if prov in API_PROVIDERS:
+        _mf, _d, _kf, label, _kurl = API_MODELS[prov]
+        ok(f"Провайдер ИИ: API ({label}), модель «{prov_models.get(prov) or 'не задана'}»")
+        if prov == PROV_GROQ:
+            note("Groq: быстрый бесплатный API; при ошибке 429 подождите минуту или переключитесь.")
+        elif prov == PROV_SAMBANOVA:
+            note("SambaNova: бесплатный лимит 20 запросов/день (gpt-oss-120b, gemma-4-31B-it); "
+                 "ошибка 402 — подождите до конца дня или добавьте платёжный метод "
+                 "на cloud.sambanova.ai/plans/billing.")
+        elif prov == PROV_COHERE:
+            note("Cohere: бесплатные модели с лимитами; command-a-03-2025 — лучшая, "
+                 "command-r7b-12-2024 — быстрая.")
     else:
         ok(f"Провайдер ИИ: Ollama, модель «{ollama_model}»")
 
@@ -866,11 +901,20 @@ def check_environment(provider="", api_model="", ollama_model="", speech_model="
     return "\n".join(lines)
 
 
-def openai_chat(url, host, label, model, system, user, api_key, timeout=300):
-    """Запрос к OpenAI-совместимому API (OpenRouter, Groq и т.п.)."""
+def openai_chat(url, host, label, model, system, user, api_key, timeout=300, parse=None):
+    """Запрос к OpenAI-совместимому API (OpenRouter, Groq, SambaNova и т.п.).
+
+    parse — как достать текст из ответа (по умолчанию формат OpenAI:
+    choices[0].message.content); у Cohere формат другой.
+    """
     key = (api_key or "").strip()
     if not key:
         raise RuntimeError(f"не задан ключ {label} — вставьте его в поле «Ключ API»")
+
+    def _openai_text(j):
+        msg = (j.get("choices") or [{}])[0].get("message") or {}
+        return (msg.get("content") or "").strip() or (msg.get("reasoning") or "").strip()
+    parse = parse or _openai_text
     body = json.dumps({"model": model, "temperature": 0.3,
                        "messages": [{"role": "system", "content": system},
                                     {"role": "user", "content": user}]}).encode("utf-8")
@@ -888,6 +932,9 @@ def openai_chat(url, host, label, model, system, user, api_key, timeout=300):
                 j = json.load(r)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:300]
+            if e.code == 402:
+                detail += (" — исчерпан бесплатный лимит или нужен платёжный метод "
+                           "у провайдера (подробности у провайдера)")
             last = RuntimeError(f"{label} вернул {e.code}: {detail}")
             if e.code not in (429, 500, 502, 503, 504):
                 raise last                        # ключ/модель/кредиты — повтор бессмысленен
@@ -897,8 +944,7 @@ def openai_chat(url, host, label, model, system, user, api_key, timeout=300):
             last = RuntimeError(f"нет связи с {host}: {e}")
             time.sleep(4 * att)
             continue
-        msg = (j.get("choices") or [{}])[0].get("message") or {}
-        out = (msg.get("content") or "").strip() or (msg.get("reasoning") or "").strip()
+        out = (parse(j) or "").strip()
         if out:
             return out
         last = RuntimeError(f"модель {model} вернула пустой ответ: {str(j)[:200]}")
@@ -916,12 +962,34 @@ def groq_chat(model, system, user, api_key, timeout=300):
     return openai_chat(GROQ_URL, "api.groq.com", "Groq", model, system, user, api_key, timeout)
 
 
+def sambanova_chat(model, system, user, api_key, timeout=300):
+    """Запрос к API SambaNova (OpenAI-совместимый): https://cloud.sambanova.ai/apis"""
+    return openai_chat(SAMBA_URL, "api.sambanova.ai", "SambaNova", model, system, user,
+                       api_key, timeout)
+
+
+def _cohere_text(j):
+    """Текст ответа Cohere v2: {"message": {"content": [{"text": …}]}}."""
+    content = ((j.get("message") or {}).get("content") or [])
+    return "".join(c.get("text", "") for c in content if isinstance(c, dict)).strip()
+
+
+def cohere_chat(model, system, user, api_key, timeout=300):
+    """Запрос к API Cohere v2: https://docs.cohere.com/reference/chat"""
+    return openai_chat(COHERE_URL, "api.cohere.com", "Cohere", model, system, user,
+                       api_key, timeout, parse=_cohere_text)
+
+
 def make_chat(provider, model, url="", key=""):
     """Функция (system, user) -> ответ модели для выбранного провайдера."""
     if provider == PROV_API:
         return lambda s, u: openrouter_chat(model, s, u, key)
     if provider == PROV_GROQ:
         return lambda s, u: groq_chat(model, s, u, key)
+    if provider == PROV_SAMBANOVA:
+        return lambda s, u: sambanova_chat(model, s, u, key)
+    if provider == PROV_COHERE:
+        return lambda s, u: cohere_chat(model, s, u, key)
     return lambda s, u: ollama_chat(url, model, s, u)
 
 
@@ -1543,13 +1611,19 @@ class App(tk.Tk):
         self.ai, self.count = tk.BooleanVar(value=False), tk.IntVar(value=5)
         cfg = load_cfg()
         self.ai.set(cfg.get("ai_enabled", True))          # запоминаем прошлый выбор
-        self.ai_prov = tk.StringVar(value=cfg.get("provider", PROV_OLLAMA))
+        prov0 = cfg.get("provider", PROV_OLLAMA)
+        if prov0 not in (PROV_OLLAMA,) + API_PROVIDERS:
+            prov0 = PROV_OLLAMA
+        self.ai_prov = tk.StringVar(value=prov0)
         self._ollama_model = cfg.get("ollama_model", "qwen3:8b")
-        self._api_model = cfg.get("api_model", API_DEFAULT_MODEL)
-        self.ai_model = tk.StringVar(value=self._api_model if cfg.get("provider") == PROV_API
-                                     else self._ollama_model)
+        self._api_models = {p: cfg.get(field, default)
+                            for p, (field, default, _kf, _l, _u) in API_MODELS.items()}
+        self._keys = {p: cfg.get(kfield, "")
+                      for p, (_mf, _d, kfield, _l, _u) in API_MODELS.items()}
+        self.ai_model = tk.StringVar(value=self._ollama_model if prov0 == PROV_OLLAMA
+                                     else self._api_models[prov0])
         self.ai_url = tk.StringVar(value=cfg.get("ollama_url", "http://localhost:11434"))
-        self.ai_key = tk.StringVar(value=cfg.get("api_key", ""))
+        self.ai_key = tk.StringVar(value=self._keys.get(prov0, ""))
 
         g = ttk.Frame(self)
         g.pack(fill="x", **pad)
@@ -1582,9 +1656,9 @@ class App(tk.Tk):
         self.ai_url_ent = ttk.Entry(g, textvariable=self.ai_url)
         self.ai_url_ent.grid(row=7, column=1, sticky="ew", padx=6, pady=2)
         ttk.Label(g, text="ИИ-провайдер").grid(row=8, column=0, sticky="w")
-        ttk.Combobox(g, textvariable=self.ai_prov, values=[PROV_OLLAMA, PROV_API],
+        ttk.Combobox(g, textvariable=self.ai_prov, values=[PROV_OLLAMA, *API_PROVIDERS],
                      state="readonly").grid(row=8, column=1, sticky="ew", padx=6, pady=2)
-        self.ai_key_lbl = ttk.Label(g, text="Ключ API (openrouter.ai/keys)")
+        self.ai_key_lbl = ttk.Label(g, text="Ключ API")
         self.ai_key_lbl.grid(row=9, column=0, sticky="w")
         self.ai_key_ent = ttk.Entry(g, textvariable=self.ai_key, show="*")
         self.ai_key_ent.grid(row=9, column=1, sticky="ew", padx=6, pady=2)
@@ -1605,18 +1679,26 @@ class App(tk.Tk):
             self.src.insert("1.0", p)
 
     def on_prov(self, *_):
-        """Переключение Ollama/API: своя модель у каждого провайдера, показываем нужные поля."""
+        """Смена провайдера: своя модель и свой ключ у каждого, показываем нужные поля."""
         new = self.ai_prov.get()
         if new != self._shown_prov:
-            if new == PROV_API:
-                self._ollama_model = self.ai_model.get().strip() or self._ollama_model
-                self.ai_model.set(self._api_model)
-            else:
-                self._api_model = self.ai_model.get().strip() or self._api_model
-                self.ai_model.set(self._ollama_model)
+            cur = self.ai_model.get().strip()
+            if self._shown_prov == PROV_OLLAMA:
+                self._ollama_model = cur or self._ollama_model
+            else:                                  # запоминаем модель и ключ уходящего API
+                self._api_models[self._shown_prov] = cur or self._api_models[self._shown_prov]
+                self._keys[self._shown_prov] = self.ai_key.get().strip()
             self._shown_prov = new
-        api = new == PROV_API
-        self.ai_model_lbl.config(text="Модель API (openrouter)" if api else "Модель Ollama")
+        api = new in API_PROVIDERS
+        if api:
+            _mf, _d, _kf, label, key_url = API_MODELS[new]
+            self.ai_model.set(self._api_models[new])
+            self.ai_key.set(self._keys.get(new, ""))
+            self.ai_model_lbl.config(text=f"Модель API ({label})")
+            self.ai_key_lbl.config(text=f"Ключ {label} ({key_url})")
+        else:
+            self.ai_model.set(self._ollama_model)
+            self.ai_model_lbl.config(text="Модель Ollama")
         self.ai_url_lbl.grid_remove() if api else self.ai_url_lbl.grid()
         self.ai_url_ent.grid_remove() if api else self.ai_url_ent.grid()
         self.ai_key_lbl.grid() if api else self.ai_key_lbl.grid_remove()
@@ -1639,16 +1721,22 @@ class App(tk.Tk):
             return
         self.btn.config(state="disabled")
         prov = self.ai_prov.get()
-        if prov == PROV_API:
-            self._api_model = self.ai_model.get().strip() or API_DEFAULT_MODEL
+        cur = self.ai_model.get().strip()
+        if prov == PROV_OLLAMA:
+            self._ollama_model = cur or self._ollama_model
         else:
-            self._ollama_model = self.ai_model.get().strip() or self._ollama_model
+            field, default, kfield, _l, _u = API_MODELS[prov]
+            self._api_models[prov] = cur or default
+            self._keys[prov] = self.ai_key.get().strip()
         cfg = load_cfg()
         cfg.update(provider=prov, ollama_model=self._ollama_model, ollama_url=self.ai_url.get().strip(),
-                   api_model=self._api_model, api_key=self.ai_key.get().strip(), ai_enabled=self.ai.get())
-        save_cfg(cfg)                                    # ключ остаётся в %LOCALAPPDATA%, не в репозитории
-        chat = make_chat(prov, self.ai_model.get().strip(), self.ai_url.get().strip(),
-                         self.ai_key.get().strip()) if prov == PROV_API else None
+                   ai_enabled=self.ai.get())
+        for p, (mfield, _d, kfield, _l, _u) in API_MODELS.items():
+            cfg[mfield] = self._api_models.get(p, "")
+            cfg[kfield] = self._keys.get(p, "")
+        save_cfg(cfg)                                    # ключи уходят в Windows Credential Manager
+        chat = (make_chat(prov, cur, self.ai_url.get().strip(), self.ai_key.get().strip())
+                if prov in API_PROVIDERS else None)
         args = (src, self.out.get(), VOICES[self.voice.get()], self.model.get(),
                 self.lo.get(), self.hi.get(), self.bg.get().strip().strip('"'),
                 self.ai.get(), self.ai_model.get().strip(), self.ai_url.get().strip(), self.count.get(), chat)

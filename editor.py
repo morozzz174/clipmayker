@@ -747,12 +747,14 @@ class Main(QMainWindow):
                            "и даст заголовки. Без галочки — обычная нарезка по длине.\n"
                            "Состояние галочки запоминается между запусками.")
         self.ai_prov = QComboBox()
-        self.ai_prov.addItems([core.PROV_OLLAMA, core.PROV_API, core.PROV_GROQ])
+        self.ai_prov.addItems([core.PROV_OLLAMA] + list(core.API_PROVIDERS))
         rec_ollama = core.default_ollama_model()
         self.ai_prov.setToolTip("Где считать:\n"
                                 "· Ollama — локально и бесплатно (нужна установленная Ollama + модель);\n"
                                 "· OpenRouter — бесплатные модели с дневным лимитом;\n"
-                                "· Groq — быстрый бесплатный API (модели gpt-oss и другие).\n"
+                                "· Groq — быстрый бесплатный API (gpt-oss и другие);\n"
+                                "· SambaNova — бесплатные модели 20 запросов/день;\n"
+                                "· Cohere — бесплатные модели command-a/command-r с лимитами.\n"
                                 f"На этом ПК рекомендуется: облачный API или лёгкая модель Ollama «{rec_ollama}».")
         self._shown_prov = cfg.get("provider", core.PROV_OLLAMA)
         if self._shown_prov not in (core.PROV_OLLAMA,) + core.API_PROVIDERS:
@@ -761,19 +763,17 @@ class Main(QMainWindow):
         self._ollama_model = cfg.get("ollama_model") or rec_ollama
         if self._ollama_model == "qwen3:8b" and rec_ollama != "qwen3:8b":
             self._ollama_model = rec_ollama
-        self._api_model = cfg.get("api_model", core.API_DEFAULT_MODEL)
-        self._groq_model = cfg.get("groq_model", core.GROQ_DEFAULT_MODEL)
-        if self._shown_prov == core.PROV_GROQ:
-            initial_model = self._groq_model
-        elif self._shown_prov == core.PROV_API:
-            initial_model = self._api_model
+        self._api_models = {p: cfg.get(field, default)
+                            for p, (field, default, _kf, _l, _u) in core.API_MODELS.items()}
+        if self._shown_prov in core.API_PROVIDERS:
+            initial_model = self._api_models[self._shown_prov]
         else:
             initial_model = self._ollama_model
         self.model = QLineEdit(initial_model)
         self.model.setToolTip("Модель ИИ для подбора моментов")
-        self._keys = {core.PROV_API: cfg.get("api_key", ""),
-                      core.PROV_GROQ: cfg.get("groq_api_key", "")}
-        initial_key = self._keys.get(self._shown_prov, self._keys[core.PROV_API])
+        self._keys = {p: cfg.get(kfield, "")
+                      for p, (_mf, _d, kfield, _l, _u) in core.API_MODELS.items()}
+        initial_key = self._keys.get(self._shown_prov, "")
         self.api_key = QLineEdit(initial_key)
         self.api_key.setEchoMode(QLineEdit.Password)
         self._update_key_hints()
@@ -975,12 +975,11 @@ class Main(QMainWindow):
             return
         prov = self.ai_prov.currentText()
         cur = self.model.text().strip()
-        api_model = cur if prov == core.PROV_API else self._api_model
-        ollama_model = cur if prov == core.PROV_OLLAMA else self._ollama_model
-        groq_model = cur if prov == core.PROV_GROQ else self._groq_model
-        args = dict(provider=prov, api_model=api_model, ollama_model=ollama_model,
-                    groq_model=groq_model, speech_model=self.wmodel.currentText(),
-                    yt_mode=self.yt_mode_key())
+        args = dict(provider=prov,
+                    ollama_model=cur if prov == core.PROV_OLLAMA else self._ollama_model,
+                    speech_model=self.wmodel.currentText(), yt_mode=self.yt_mode_key())
+        for p, (mfield, _d, _kf, _l, _u) in core.API_MODELS.items():
+            args[mfield] = cur if p == prov else self._api_models.get(p, "")
         self.status.setText("Проверяю окружение…")
         self.bg(lambda: core.check_environment(**args), self._check_done)
 
@@ -1114,14 +1113,13 @@ class Main(QMainWindow):
 
     def _update_key_hints(self):
         prov = getattr(self, "_shown_prov", core.PROV_API)
-        if prov == core.PROV_GROQ:
-            self.api_key.setPlaceholderText("Ключ Groq (console.groq.com/keys)")
-            self.api_key.setToolTip("Ключ Groq. Бесплатный API: модели openai/gpt-oss-20b, "
-                                    "openai/gpt-oss-120b и другие.\nКлюч: console.groq.com/keys")
+        if prov in core.API_MODELS:
+            _mf, _d, _kf, label, key_url = core.API_MODELS[prov]
+            self.api_key.setPlaceholderText(f"Ключ {label} ({key_url})")
+            self.api_key.setToolTip(f"Ключ {label}. {core.KEY_HINTS.get(prov, '')}")
         else:
-            self.api_key.setPlaceholderText("Ключ OpenRouter (openrouter.ai/keys)")
-            self.api_key.setToolTip("Ключ OpenRouter. Бесплатные модели: openrouter/free, "
-                                    "z-ai/glm-5.3:free, google/gemma-4-31b-it:free")
+            self.api_key.setPlaceholderText("Ключ API")
+            self.api_key.setToolTip("")
 
     def on_prov(self, new):
         """Смена провайдера ИИ: у каждого своя модель и свой ключ API."""
@@ -1131,19 +1129,13 @@ class Main(QMainWindow):
         cur = self.model.text().strip()
         if old == core.PROV_OLLAMA:
             self._ollama_model = cur or self._ollama_model
-        elif old == core.PROV_API:
-            self._api_model = cur or self._api_model
-        elif old == core.PROV_GROQ:
-            self._groq_model = cur or self._groq_model
+        else:
+            self._api_models[old] = cur or self._api_models[old]
         if old in core.API_PROVIDERS:
             self._keys[old] = self.api_key.text().strip()
         self._shown_prov = new
-        if new == core.PROV_GROQ:
-            self.model.setText(self._groq_model)
-        elif new == core.PROV_API:
-            self.model.setText(self._api_model)
-        else:
-            self.model.setText(self._ollama_model)
+        self.model.setText(self._ollama_model if new == core.PROV_OLLAMA
+                          else self._api_models.get(new, ""))
         is_api = new in core.API_PROVIDERS
         self.api_key.setVisible(is_api)
         if is_api:
@@ -1412,23 +1404,21 @@ class Main(QMainWindow):
             return
         prov = self.ai_prov.currentText()
         cur = self.model.text().strip()
-        if prov == core.PROV_API:
-            self._api_model = cur or self._api_model
-        elif prov == core.PROV_GROQ:
-            self._groq_model = cur or self._groq_model
-        else:
+        if prov == core.PROV_OLLAMA:
             self._ollama_model = cur or self._ollama_model
+        else:
+            self._api_models[prov] = cur or self._api_models[prov]
         if prov in core.API_PROVIDERS:
             self._keys[prov] = self.api_key.text().strip()
         cfg = core.load_cfg()
-        cfg.update(provider=prov, ollama_model=self._ollama_model, api_model=self._api_model,
-                   groq_model=self._groq_model,
-                   api_key=self._keys.get(core.PROV_API, ""),
-                   groq_api_key=self._keys.get(core.PROV_GROQ, ""),
+        cfg.update(provider=prov, ollama_model=self._ollama_model,
                    ai_enabled=self.ai.isChecked(),
                    speech_model=self.wmodel.currentText(),
                    font_text=self.font.currentText(), text_color=self.color.currentText(),
                    yt_mode=self.yt_mode_key())
+        for p, (mfield, _d, kfield, _l, _u) in core.API_MODELS.items():
+            cfg[mfield] = self._api_models.get(p, "")
+            cfg[kfield] = self._keys.get(p, "")
         core.save_cfg(cfg)                     # ключи уходят в Windows Credential Manager
         chat = self.ai_chat(cfg)
         self._stop.clear()
