@@ -553,7 +553,8 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
             fc += ";" + "".join(f"[a{k}]" for k in range(len(aud))) + f"amix=inputs={len(aud)}:duration=longest:normalize=0[m]"
             lab = "[m]"
         cmd += ["-filter_complex", fc, "-map", "0:v", "-map", lab, "-c:a", "aac", "-b:a", "160k"]
-    cmd += ["-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "ultrafast" if fast else "veryfast",
+    cmd += ["-t", f"{dur:.2f}", "-threads", str(core.video_threads()),
+            "-c:v", "libx264", "-preset", "ultrafast" if fast else "veryfast",
             "-crf", "30" if fast else "21", "-pix_fmt", "yuv420p", out]
     run_ffmpeg(cmd, wd, dur, prog)
 
@@ -1738,6 +1739,20 @@ class Main(QMainWindow):
         if not s:
             self.status.setText("Сначала откройте видео («Открыть файл…») или вставьте ссылку.")
             return
+        if self.wmodel.currentText() == "medium":
+            ram = core.total_ram_gb()
+            if 0 < ram <= 4.5:
+                ans = QMessageBox.warning(
+                    self, "Тяжёлая модель речи",
+                    f"Модель medium на ПК с {ram:.1f} ГБ ОЗУ может занять почти всю память "
+                    "и распознавать очень долго.\n\nВсё равно запустить medium?\n"
+                    "Лучше выбрать base или small — быстрее и безопаснее.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if ans != QMessageBox.Yes:
+                    msg = "Запуск medium отменён — выберите base/small/tiny."
+                    self.status.setText(msg)
+                    self.add_log(msg)
+                    return
         prov = self.ai_prov.currentText()
         cur = self.model.text().strip()
         if prov == core.PROV_OLLAMA:

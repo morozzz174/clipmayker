@@ -122,6 +122,22 @@ def default_speech_model():
     return "small"
 
 
+def _thread_budget():
+    cpus = os.cpu_count() or 2
+    ram = total_ram_gb()
+    if 0 < ram <= 4.5:
+        return max(1, min(cpus, 2))
+    return max(1, min(cpus, 4))
+
+
+def speech_threads():
+    return _thread_budget()
+
+
+def video_threads():
+    return _thread_budget()
+
+
 def default_ollama_model():
     ram = total_ram_gb()
     if 0 < ram <= 4.5:
@@ -1743,7 +1759,10 @@ def _save_json(path, data):
 def transcribe(path, model_name, log=print, checkpoint=None, stop_event=None):
     from faster_whisper import WhisperModel
     d = ensure_model(model_name, log)
-    log(f"Модель «{model_name}» на месте, распознаю речь…")
+    threads = speech_threads()
+    ram = total_ram_gb()
+    cap = f" — ограничено для {ram:.1f} ГБ ОЗУ" if 0 < ram <= 4.5 else ""
+    log(f"Модель «{model_name}» на месте, распознаю речь (потоков CPU: {threads}{cap})…")
     total = _duration(path)
     out, resume_at = [], 0.0
     if checkpoint and os.path.exists(checkpoint):
@@ -1757,7 +1776,7 @@ def transcribe(path, model_name, log=print, checkpoint=None, stop_event=None):
                 log(f"Продолжаю распознавание с {hms(resume_at)} — сохранено {len(out)} фраз.")
         except Exception:
             out, resume_at = [], 0.0
-    model = WhisperModel(d, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+    model = WhisperModel(d, device="cpu", compute_type="int8", cpu_threads=threads)
     if resume_at >= total > 0:
         return out
     audio_arg, kw = path, {}
