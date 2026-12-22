@@ -4,19 +4,22 @@ import glob
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QObject, QPointF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QObject, QPointF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget)
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMainWindow,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider,
+                               QTabWidget, QVBoxLayout, QWidget)
 
 import app as core
 
@@ -241,6 +244,64 @@ def box(cls, *items):
     return lay
 
 
+def page(lay):
+    """Макет → страница для вкладки."""
+    w = QWidget()
+    w.setLayout(lay)
+    return w
+
+
+# --- тёмная тема: единый QSS на всё приложение ---
+DARK_QSS = """
+QMainWindow, QWidget { background:#1b1d22; color:#dfe3ea; }
+QLabel { color:#dfe3ea; background:transparent; }
+QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox, QListWidget {
+    background:#24272e; color:#e8eaed; border:1px solid #3a3f49; border-radius:5px;
+    padding:3px 6px; selection-background-color:#3b6fd4; selection-color:#ffffff;
+}
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border:1px solid #5b8def; }
+QComboBox::drop-down { border:none; width:22px; }
+QComboBox::down-arrow { border-left:4px solid transparent; border-right:4px solid transparent;
+    border-top:5px solid #aeb6c2; margin-right:8px; }
+QComboBox QAbstractItemView { background:#24272e; color:#e8eaed; border:1px solid #3a3f49;
+    selection-background-color:#3b6fd4; selection-color:#ffffff; }
+QPushButton {
+    background:#2d313a; color:#e8eaed; border:1px solid #3f4550;
+    border-radius:5px; padding:5px 11px;
+}
+QPushButton:hover { background:#39404c; }
+QPushButton:pressed { background:#24272e; }
+QPushButton:disabled { color:#79808d; background:#24272e; border:1px solid #2f333b; }
+QTabWidget::pane { border:1px solid #3a3f49; background:#1f2228; border-radius:6px; top:-1px; }
+QTabBar::tab { background:#24272e; color:#aeb6c2; padding:6px 16px;
+    border:1px solid #3a3f49; border-bottom:none;
+    border-top-left-radius:6px; border-top-right-radius:6px; margin-right:2px; }
+QTabBar::tab:selected { background:#2f3440; color:#ffffff; }
+QTabBar::tab:!selected { margin-top:2px; }
+QProgressBar { background:#24272e; border:1px solid #3a3f49; border-radius:5px;
+    text-align:center; color:#e8eaed; font-size:11px; min-height:16px; }
+QProgressBar::chunk { background:#3b6fd4; border-radius:4px; }
+QListWidget::item { padding:5px 4px; border-radius:4px; }
+QListWidget::item:selected { background:#3b6fd4; color:#ffffff; }
+QListWidget::item:hover { background:#2d313a; }
+QCheckBox, QRadioButton { color:#dfe3ea; spacing:6px; }
+QCheckBox::indicator { width:16px; height:16px; border-radius:3px;
+    border:1px solid #3a3f49; background:#24272e; }
+QCheckBox::indicator:checked { background:#3b6fd4; border-color:#5b8def; }
+QSlider::groove:horizontal { height:6px; background:#24272e; border-radius:3px; }
+QSlider::sub-page:horizontal { background:#3b6fd4; border-radius:3px; }
+QSlider::handle:horizontal { width:14px; height:14px; margin:-5px 0; border-radius:7px;
+    background:#e8eaed; border:1px solid #3a3f49; }
+QToolTip { background:#2d313a; color:#e8eaed; border:1px solid #3f4550; padding:3px; }
+QScrollBar:vertical { background:#1f2228; width:12px; border-radius:6px; margin:0; }
+QScrollBar::handle:vertical { background:#3a3f49; border-radius:6px; min-height:26px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; width:0; }
+QScrollBar:horizontal { background:#1f2228; height:12px; border-radius:6px; margin:0; }
+QScrollBar::handle:horizontal { background:#3a3f49; border-radius:6px; min-width:26px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { height:0; width:0; }
+"""
+
+
 def has_audio(path):
     """Есть ли в файле аудиодорожка (тихое видео не должно ломать рендер)."""
     if not core.FFPROBE:
@@ -336,14 +397,16 @@ def subject_offset(src, start, end, sample=0.5):
     return x
 
 
-def grab_frame(src, t, out, track=True):
-    """Один кадр 9:16 под обложку: обрезка как в ролике + масштаб 1080x1920.
+def grab_frame(src, t, out, track=True, size=(1080, 1920)):
+    """Один кадр 9:16 под обложку или миниатюру: обрезка как в ролике.
 
-    t — секунда исходника; track — автокадр за героем (тот же x, что в render).
+    t — секунда исходника; track — автокадр за героем (тот же x, что в render);
+    size — итоговый размер (по умолчанию 1080x1920, для списка клипов — мелкий).
     """
     src, out = os.path.abspath(src), os.path.abspath(out)
     x = subject_offset(src, max(0.0, t - 0.5), t + 0.5) if track else "(iw-ow)/2"
-    vf = f"crop=min(iw\\,ih*9/16):ih:x={x}:y=0,scale=1080:1920,setsar=1"
+    vf = (f"crop=min(iw\\,ih*9/16):ih:x={x}:y=0,"
+          f"scale={int(size[0])}:{int(size[1])},setsar=1")
     core.run([core.FFMPEG, "-y", "-ss", f"{t:.2f}", "-i", src, "-vf", vf,
               "-frames:v", "1", out])
     return out
@@ -372,7 +435,42 @@ def draw_cover(path, text, sub, family, rgb):
     return path
 
 
-def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial", color="&H00FFFFFF"):
+def run_ffmpeg(cmd, wd, dur=0.0, prog=None):
+    """core.run, но с процентами: prog(pct) вызывается по ходу рендера.
+
+    ffmpeg пишет прогресс в stdout (-progress pipe:1), логи — в stderr.
+    Без prog или без длительности — обычный синхронный запуск.
+    """
+    if not prog or dur <= 0:
+        core.run(cmd, cwd=wd)
+        return
+    p = subprocess.Popen([cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]],
+                         cwd=wd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, encoding="utf-8", errors="replace",
+                         creationflags=getattr(core, "NOWIN", 0))
+    err = []
+    threading.Thread(target=lambda: err.extend(p.stderr), daemon=True).start()
+    last = -1
+    for line in p.stdout:                       # out_time_us=1234567
+        line = line.strip()
+        if not line.startswith(("out_time_us=", "out_time_ms=")):
+            continue
+        try:
+            t = int(line.split("=", 1)[1]) / 1e6   # оба в микросекундах
+        except ValueError:
+            continue
+        pct = max(0, min(99, int(t * 100 / dur)))
+        if pct != last:
+            last = pct
+            prog(pct)
+    p.wait()
+    if p.returncode:
+        raise RuntimeError("".join(err)[-1500:])
+    prog(100)
+
+
+def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial",
+           color="&H00FFFFFF", prog=None):
     """Собираем ролик 9:16 ровно с теми настройками, что видны в окне.
 
     font / color — шрифт и цвет текста (сверху и субтитры).
@@ -437,13 +535,15 @@ def render(src, c, segs, out, wd, voice_name, scale=1.0, fast=False, font="Arial
         cmd += ["-filter_complex", fc, "-map", "0:v", "-map", lab, "-c:a", "aac", "-b:a", "160k"]
     cmd += ["-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "ultrafast" if fast else "veryfast",
             "-crf", "30" if fast else "21", "-pix_fmt", "yuv420p", out]
-    core.run(cmd, cwd=wd)
+    run_ffmpeg(cmd, wd, dur, prog)
 
 
 class Bus(QObject):
     done = Signal(object, object, object)
     msg = Signal(str)
     stage = Signal(int)        # 0 скачивание, 1 речь, 2 ИИ/нарезка, 3 готово
+    prog = Signal(int)         # проценты текущей операции (рендер, скачивание)
+    thumb = Signal(int, float, str)   # миниатюра: строка, start клипа, путь к картинке
 
 
 class Stopped(Exception):
@@ -585,6 +685,10 @@ class Main(QMainWindow):
         self.bus.done.connect(lambda cb, r, e: cb(r, e))
         self.bus.msg.connect(lambda m: self.status.setText(m))
         self.bus.stage.connect(self.on_stage)
+        self.bus.prog.connect(self.on_prog)
+        self.bus.thumb.connect(self.on_thumb)
+        self._thumb_cache = {}                     # (src, start) -> картинка миниатюры
+        self._thumb_gen = 0                        # поколение задачи миниатюр
         self._stage_i, self._stage_t0, self._stage_dur, self._stage_err = -1, 0.0, {}, False
         self._stage_stop = False                   # текущий этап прерван пользователем
         self._need_dl = False
@@ -603,7 +707,7 @@ class Main(QMainWindow):
                        "&nbsp;→&nbsp; <b>3.</b> выберите клип в списке и поправьте границы/тексты &nbsp;→&nbsp; "
                        "<b>4.</b> «Сохранить ролик…»")
         steps.setWordWrap(True)
-        steps.setStyleSheet("color:#334455; background:#eef3f8; border:1px solid #ccd9e6; "
+        steps.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
                             "border-radius:6px; padding:6px;")
         b_open = QPushButton("Открыть файл…")
         b_open.setToolTip("Выбрать видеофайл с компьютера")
@@ -634,7 +738,7 @@ class Main(QMainWindow):
         self.b_stop.setVisible(False)              # показываем, только пока что-то идёт
         self.stage = QLabel("")
         self.stage.setWordWrap(True)
-        self.stage.setStyleSheet("color:#334455; background:#f6f8fa; border:1px solid #dde3ea; "
+        self.stage.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
                                  "border-radius:6px; padding:5px; font-size:11px;")
         cfg = core.load_cfg()
         self.ai = QCheckBox("ИИ-подбор:")
@@ -695,6 +799,8 @@ class Main(QMainWindow):
                                 "· напрямую — без прокси;\n"
                                 "· через прокси — использовать системный прокси Windows.")
         self.lst = QListWidget()
+        self.lst.setIconSize(QSize(56, 100))     # миниатюра клипа 9:16 в пункте списка
+        self.lst.setSpacing(4)
         self.lst.setToolTip("Найденные клипы. Выберите клип — его настройки появятся справа")
         self.lst.currentRowChanged.connect(self.select)
         b_add = QPushButton("+ Клип с текущего места")
@@ -803,6 +909,10 @@ class Main(QMainWindow):
         b_all.clicked.connect(self.save_all)
         self.status = QLabel("Откройте видео или вставьте ссылку и нажмите «Найти моменты».")
         self.status.setWordWrap(True)
+        self.pbar = QProgressBar()               # проценты скачивания/рендера
+        self.pbar.setRange(0, 100)
+        self.pbar.setVisible(False)
+        self.pbar.setToolTip("Прогресс текущей операции: скачивание или рендер")
         self.btns = [self.b_find, b_improve, b_review, b_series, b_cover, b_clean, b_pv, b_save, b_all]
 
         for sig in (self.ttl.textChanged, self.caption.textChanged, self.tags.textChanged,
@@ -826,14 +936,24 @@ class Main(QMainWindow):
                    self.lst, box(QHBoxLayout, b_add, b_del))
         mid = box(QVBoxLayout, self.vstage, self.slider, box(QHBoxLayout, b_play, b_s, b_e),
                   box(QHBoxLayout, QLabel("Начало"), self.sp_s, QLabel("Конец"), self.sp_e))
-        right = box(QVBoxLayout, QLabel("Название"), self.ttl, QLabel("Текст сверху"), self.caption,
+        # правая колонка — вкладки: текст, звук, видео; под ними общий статус и прогресс
+        tabs = QTabWidget()
+        lay_t = box(QVBoxLayout, QLabel("Название"), self.ttl,
+                    QLabel("Текст сверху"), self.caption,
                     QLabel("Хештеги (для описания)"), self.tags,
                     box(QHBoxLayout, QLabel("Шрифт"), self.font, QLabel("Цвет"), self.color),
                     box(QHBoxLayout, self.subs, QLabel("режим:"), self.submode), b_clean,
-                    self.track,
-                    QLabel("Озвучка"), self.voice, self.vname, QLabel("Музыка и громкость"),
-                    box(QHBoxLayout, self.music, b_music), self.mvol, self.mute,
-                    b_improve, b_review, b_series, b_cover, b_pv, b_save, b_all, self.status)
+                    b_improve, b_review, b_series, b_cover)
+        lay_s = box(QVBoxLayout, QLabel("Озвучка"), self.voice, self.vname,
+                    QLabel("Музыка и громкость"),
+                    box(QHBoxLayout, self.music, b_music), self.mvol, self.mute)
+        lay_v = box(QVBoxLayout, self.track, b_pv, b_save, b_all)
+        for lay in (lay_t, lay_s, lay_v):        # пустое место — в конец, а не между полями
+            lay.addStretch(1)
+        tabs.addTab(page(lay_t), "Текст")
+        tabs.addTab(page(lay_s), "Звук")
+        tabs.addTab(page(lay_v), "Видео")
+        right = box(QVBoxLayout, tabs, self.status, self.pbar)
         root = QHBoxLayout()
         root.addLayout(left, 2)
         root.addLayout(mid, 5)
@@ -911,6 +1031,26 @@ class Main(QMainWindow):
         self.busy = v
         for b in self.btns:
             b.setEnabled(not v)
+        self.pbar.setVisible(v)                  # проценты — только пока что-то идёт
+        if v:
+            self.pbar.setValue(0)
+
+    def on_prog(self, pct):
+        """Проценты из ffmpeg/yt-dlp — на прогресс-бар внизу правой колонки."""
+        if not self.busy:
+            return                               # работа уже кончилась — опоздавший процент не показываем
+        self.pbar.setVisible(True)
+        self.pbar.setValue(max(0, min(100, pct)))
+
+    def on_thumb(self, row, start, path):
+        """Готовая миниатюра клипа из фонового потока — вешаем на пункт списка."""
+        item = self.lst.item(row)
+        if item is None or row >= len(self.clips):
+            return
+        if abs(self.clips[row].start - start) > 1e-6:
+            return                               # список уже перестроили — картинка устарела
+        if os.path.isfile(path):
+            item.setIcon(QIcon(path))
 
     # --- остановка длинной работы (скачивание по ссылке, анализ) ---
     def stop_work(self):
@@ -1016,10 +1156,41 @@ class Main(QMainWindow):
 
     def refill(self, row=0):
         self.lst.clear()
+        src = self.src
         for i, c in enumerate(self.clips):
-            self.lst.addItem(label(i, c))
+            it = QListWidgetItem(label(i, c))
+            p = self._thumb_cache.get((src, c.start))   # миниатюра уже есть — ставим сразу
+            if p and os.path.isfile(p):
+                it.setIcon(QIcon(p))
+            self.lst.addItem(it)
         if self.clips:
             self.lst.setCurrentRow(row)
+        self._thumbs_bg()
+
+    def _thumbs_bg(self):
+        """Миниатюры клипов: один кадр из середины каждого, в фоне, в кэш."""
+        if not self.src or not self.clips:
+            return
+        self._thumb_gen += 1
+        gen, src = self._thumb_gen, self.src
+        todo = [(i, c.start, c.start + (c.end - c.start) / 2)
+                for i, c in enumerate(self.clips)
+                if (src, c.start) not in self._thumb_cache]
+        if not todo:
+            return
+
+        def job():
+            for i, start, t in todo:
+                if gen != self._thumb_gen:
+                    return                       # список перестроили — эта серия уже не нужна
+                path = os.path.join(self.wd, f"th{gen}_{i}.jpg")
+                try:
+                    grab_frame(src, t, path, track=False, size=(96, 171))
+                except Exception:
+                    continue                     # кадр не взять — живём без миниатюры
+                self._thumb_cache[(src, start)] = path
+                self.bus.thumb.emit(i, start, path)
+        threading.Thread(target=job, daemon=True).start()
 
     # --- клипы и плеер ---
     def select(self, i):
@@ -1162,8 +1333,11 @@ class Main(QMainWindow):
                 if st.get("eta"):
                     msg += f" · осталось ~{st['eta']} с"
                 bus.msg.emit(msg)
+                if total:
+                    bus.prog.emit(int(done * 100 / total))   # на прогресс-бар
             elif st.get("status") == "finished":
                 bus.msg.emit("Скачивание завершено, объединяю дорожки…")
+                bus.prog.emit(100)
         return hook
 
     def analyze(self, s, use_ai, model, chat=None):
@@ -1522,7 +1696,8 @@ class Main(QMainWindow):
         self.set_busy(True)
         self.status.setText("Готовлю предпросмотр…")
         self.bg(lambda: render(self.src, snap, self.segs, out, self.wd, vn, 0.5, True,
-                               self.font.currentText(), COLORS[self.color.currentText()]) or out,
+                               self.font.currentText(), COLORS[self.color.currentText()],
+                               prog=self.bus.prog.emit) or out,
                 self.previewed)
 
     def previewed(self, r, e):
@@ -1540,10 +1715,15 @@ class Main(QMainWindow):
         self.set_busy(True)
 
         def job():
+            n = len(jobs)
             for k, (c, out) in enumerate(jobs, 1):
-                self.bus.msg.emit(f"Рендер {k}/{len(jobs)}…")
-                render(self.src, c, self.segs, out, self.wd, vn, font=font, color=color)
-            return len(jobs)
+                self.bus.msg.emit(f"Рендер {k}/{n}…")
+                # общий процент: клипы идут подряд, внутри клипа — свой прогресс ffmpeg
+                base, span = (k - 1) * 100 // n, max(1, 100 // n)
+                render(self.src, c, self.segs, out, self.wd, vn, font=font, color=color,
+                       prog=lambda pct, b=base, s=span: self.bus.prog.emit(min(99, b + pct * s // 100)))
+            self.bus.prog.emit(100)
+            return n
         self.bg(job, self.saved)
 
     def saved(self, r, e):
@@ -1570,6 +1750,7 @@ class Main(QMainWindow):
 
 if __name__ == "__main__":
     qa = QApplication(sys.argv)
+    qa.setStyleSheet(DARK_QSS)               # тёмная тема — на всё приложение
     main = Main()
     main.show()
     sys.exit(qa.exec())
