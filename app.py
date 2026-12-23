@@ -458,6 +458,8 @@ def yt_range_opts(first_minutes):
         dur = info.get("duration")
         end = float(seconds)
         if dur and float(dur) > 0:
+            if float(dur) <= end + 0.5:      # ролик целиком в пределах лимита —
+                return [{}]                   # качаем нативно, без ffmpeg по сети
             end = min(end, float(dur))
         return [{"start_time": 0, "end_time": end}]
 
@@ -840,66 +842,76 @@ def yt_download(url, opts, log=print, mode="auto", stop_event=None):
         modes = [("напрямую", ""), ("через системный прокси", None)]
         if saved == "direct":
             log(f"YouTube: авто — начинаю с сохранённого маршрута «напрямую» ({host}).")
+    transient = ("ssl", "eof", "4294957242", "3436169992", "timed out", "timeout",
+                 "connection reset", "connection aborted", "failed to download",
+                 "temporarily unavailable", "503", "http error 403")
     for i, (label, proxy) in enumerate(modes):
         o = dict(base)
         if proxy is None:
             o.pop("proxy", None)
         else:
             o["proxy"] = proxy
-        done = threading.Event()
-        t0 = time.monotonic()
-        last = [t0]
+        for attempt in range(1, 3):              # сеть бывает нестабильной — 2 попытки на маршрут
+            done = threading.Event()
+            t0 = time.monotonic()
+            last = [t0]
 
-        def note(msg, _last=last):
-            _last[0] = time.monotonic()
-            if msg:
-                log(msg)
-
-        def beat(_label=label, _done=done, _last=last, _t0=t0):
-            while not _done.wait(10):
-                if stop_event and stop_event.is_set():
-                    return
-                idle = time.monotonic() - _last[0]
-                if idle >= 9:
-                    log(f"YouTube: {_label} — ответа/данных нет уже {int(idle)} с "
-                        f"(попытка идёт {int(time.monotonic() - _t0)} с)…")
-
-        o["logger"] = _YtLogger(note)
-        hooks = list(o.get("progress_hooks") or [])
-
-        def touched(hook, _last=last):
-            def wrapped(st):
+            def note(msg, _last=last):
                 _last[0] = time.monotonic()
-                return hook(st)
-            return wrapped
+                if msg:
+                    log(msg)
 
-        if hooks:
-            o["progress_hooks"] = [touched(h) for h in hooks]
-        else:
-            o["progress_hooks"] = [lambda _st, _last=last: _last.__setitem__(0, time.monotonic())]
-        hb = threading.Thread(target=beat, daemon=True)
-        hb.start()
-        try:
-            log(f"YouTube: пробую {label}…")
-            with YoutubeDL(o) as y:
-                y.download([url])
-            route = "proxy" if proxy is None else "direct"
-            prev = saved_download_route(url)
-            if remember_download_route(url, route) and prev != route:
-                note(f"YouTube: маршрут «{label}» сработал — запомнил для {host}; "
-                     f"следующий запуск начнёт с него.")
-            return
-        except Exception as ex:
-            if type(ex).__name__ == "DownloadCancelled" or (stop_event and stop_event.is_set()):
-                raise
-            msg = str(ex)
-            why = " (403/бот-проверка)" if any(k in msg.lower() for k in ("403", "forbidden", "sign in to confirm", "not a bot", "login_required")) else ""
-            if i + 1 < len(modes):
-                note(f"YouTube: {label} не сработал: {msg[:260]} — пробую {modes[i + 1][0]}…")
+            def beat(_label=label, _done=done, _last=last, _t0=t0, _attempt=attempt):
+                while not _done.wait(10):
+                    if stop_event and stop_event.is_set():
+                        return
+                    idle = time.monotonic() - _last[0]
+                    if idle >= 9:
+                        log(f"YouTube: {_label} (попытка {_attempt}/2) — ответа/данных нет уже "
+                            f"{int(idle)} с (идёт {int(time.monotonic() - _t0)} с)…")
+
+            o["logger"] = _YtLogger(note)
+            hooks = list(o.get("progress_hooks") or [])
+
+            def touched(hook, _last=last):
+                def wrapped(st):
+                    _last[0] = time.monotonic()
+                    return hook(st)
+                return wrapped
+
+            if hooks:
+                o["progress_hooks"] = [touched(h) for h in hooks]
             else:
+                o["progress_hooks"] = [lambda _st, _last=last: _last.__setitem__(0, time.monotonic())]
+            hb = threading.Thread(target=beat, daemon=True)
+            hb.start()
+            try:
+                log(f"YouTube: пробую {label}" + (f" (попытка {attempt}/2)…" if attempt > 1 else "…"))
+                with YoutubeDL(o) as y:
+                    y.download([url])
+                route = "proxy" if proxy is None else "direct"
+                prev = saved_download_route(url)
+                if remember_download_route(url, route) and prev != route:
+                    note(f"YouTube: маршрут «{label}» сработал — запомнил для {host}; "
+                         f"следующий запуск начнёт с него.")
+                return
+            except Exception as ex:
+                if type(ex).__name__ == "DownloadCancelled" or (stop_event and stop_event.is_set()):
+                    raise
+                msg = str(ex)
+                low = msg.lower()
+                why = " (403/бот-проверка)" if any(k in low for k in ("403", "forbidden", "sign in to confirm", "not a bot", "login_required")) else ""
+                if attempt < 2 and any(k in low for k in transient):
+                    note(f"YouTube: {label} — сбой сети: {msg[:220]} — повторяю эту же попытку…")
+                    if stop_event and stop_event.wait(2.0):
+                        raise
+                    continue
+                if i + 1 < len(modes):
+                    note(f"YouTube: {label} не сработал: {msg[:260]} — пробую {modes[i + 1][0]}…")
+                    break
                 raise RuntimeError(f"YouTube: ошибка скачивания{why}: {msg[:400]}") from ex
-        finally:
-            done.set()
+            finally:
+                done.set()
 
 
 def run(cmd, cwd=None):
