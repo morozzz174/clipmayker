@@ -62,6 +62,8 @@ MIN_FREE_DOWNLOAD_GB = 0.5     # минимум свободного места 
 MIN_FREE_RENDER_GB = 0.25      # минимум свободного места перед рендером
 DOWNLOADS_KEEP_DAYS = 7        # старше — автоудаление при следующем скачивании
 DOWNLOADS_MAX_GB = 3.0         # общий лимит папки загрузок
+APP_VERSION = "1.4.0"          # версия программы (держать в согласии с файлом VERSION)
+VERSION_URL = "https://raw.githubusercontent.com/morozzz174/clipmayker/main/VERSION"
 
 
 class StopRequested(Exception):
@@ -743,6 +745,35 @@ def maybe_update_ytdlp(log=print):
     except OSError:
         pass
     return None
+
+
+def check_for_updates(local=None):
+    """Сравнить версию программы с файлом VERSION в репозитории на GitHub.
+
+    Возвращает (уровень, текст): "new" — есть более новая версия,
+    "same" — версия актуальна, "offline" — проверить не удалось (нет сети).
+    """
+    local = (local or APP_VERSION).strip()
+
+    def _parse(v):
+        return tuple(int(x) for x in re.findall(r"\d+", str(v))) or (0,)
+
+    remote, last = "", None
+    for direct in (True, False):                # сначала напрямую, потом через системный прокси
+        opener = (urllib.request.build_opener(urllib.request.ProxyHandler({})) if direct
+                  else urllib.request.build_opener())
+        try:
+            with opener.open(VERSION_URL, timeout=6) as r:
+                remote = r.read().decode("utf-8", "replace").strip().split()[0]
+            break
+        except Exception as ex:
+            last = ex
+    if not remote:
+        return ("offline", f"не удалось проверить обновления ({str(last)[:80]})")
+    if _parse(remote) > _parse(local):
+        return ("new", f"Доступна новая версия {remote} (у вас {local}) — обновите: "
+                       "git pull (запуск из исходников) или заново скачайте сборку.")
+    return ("same", f"Версия {local} актуальна (на GitHub: {remote}).")
 
 
 class _YtLogger:
@@ -2431,7 +2462,7 @@ def make_text_video(text, voice, bg, out, wd, idx, log=None, stop_event=None):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Нарезка роликов 9:16: текст и озвучка")
+        self.title(f"Нарезка роликов 9:16: текст и озвучка — v{APP_VERSION}")
         self.geometry("780x780")
         self.q = queue.Queue()
         pad = {"padx": 8, "pady": 4}
@@ -2514,7 +2545,18 @@ class App(tk.Tk):
         self.btn.pack(**pad)
         self.log = ScrolledText(self, height=12, wrap="word")
         self.log.pack(fill="both", expand=True, **pad)
+        self.q.put(f"ClipMaker v{APP_VERSION} запущен.")
+        threading.Thread(target=self._check_update, daemon=True).start()
         self.poll()
+
+    def _check_update(self):
+        """Проверка новой версии на GitHub в фоне (один раз при запуске)."""
+        try:
+            level, text = check_for_updates()
+        except Exception:
+            return
+        if level == "new":                       # актуальная версия и оффлайн — молчим
+            self.q.put("⚠ " + text)
 
     def pick_src(self):
         p = filedialog.askopenfilename(filetypes=[("Видео и текст", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.txt"), ("Все файлы", "*.*")])

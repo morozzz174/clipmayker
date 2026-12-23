@@ -874,7 +874,7 @@ class CacheDialog(QDialog):
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Редактор роликов 9:16")
+        self.setWindowTitle(f"Редактор роликов 9:16 — v{core.APP_VERSION}")
         _ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
         if os.path.isfile(_ico):
             self.setWindowIcon(QIcon(_ico))        # та же иконка, что у ярлычка на рабочем столе
@@ -1266,7 +1266,17 @@ class Main(QMainWindow):
         self.refresh_ai_state()               # первый показ индикатора готовности модели
         self._restore_session()
         self._session_ready = True
-        self.add_log(f"ClipMaker запущен; файл журнала: {core.LOG_PATH}")
+        self.add_log(f"ClipMaker v{core.APP_VERSION} запущен; файл журнала: {core.LOG_PATH}")
+        threading.Thread(target=self._check_update, daemon=True).start()
+
+    def _check_update(self):
+        """Проверка новой версии на GitHub в фоне (один раз при запуске)."""
+        try:
+            level, text = core.check_for_updates()
+        except Exception:
+            return
+        if level == "new":                       # актуальная версия и оффлайн — молчим
+            self.bus.msg.emit("⚠ " + text)
 
     # --- сохранение и восстановление последнего проекта ---
     def schedule_save(self):
