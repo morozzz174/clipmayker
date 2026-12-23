@@ -341,6 +341,28 @@ https://huggingface.co/Systran/faster-whisper-small/tree/main — и скачи�
   Кнопка «⏹ Остановить» действует и на ИИ-операции, озвучку, предпросмотр и рендер:
   частичные файлы убираются, приложение остаётся открытым и готовым к новому запуску.
 
+## 3D-мультфильм по речи (ИИ-сценарий)
+
+Отдельный конвейер: ИИ читает расшифровку ролика и пишет режиссёрский сценарий
+для каждой сцены — **действие и эмоции персонажей, реплику, звуковые эффекты,
+фон и настроение музыки**. Исходная речь и звук ролика сохраняются.
+
+```bat
+venv\Scripts\python.exe make3d.py video.mp4 --script-only
+venv\Scripts\python.exe make3d.py video.mp4 --ai auto --end 60 --out cartoon.mp4
+```
+
+- `--script-only` — только сценарий: `*_script.json` и `*_script.txt` рядом с `--out`
+  (или в `--script-out`), Blender не нужен;
+- `--ai auto` берёт провайдера из настроек редактора; при недоступности ИИ сцены
+  составляются по правилам (звуки/действия по смыслу фразы);
+- `--watch groq|openrouter|cohere` — дополнительно смотрит 4 кадра каждой сцены
+  и повторяет действия людей (`vision.py`);
+- для рендера нужны **Blender** (`winget install BlenderFoundation.Blender`),
+  папка `assets` с 3D-моделями из `scene3d.py` (персонажи `Rogue`, `Barbarian`,
+  окружение `building_A`…, `bench`, `box_A`…) и `ffmpeg`; `batch.py` читает
+  `links.txt` и складывает готовые ролики в `cartoons/`.
+
 ## Участие в разработке
 
 Репозиторий: https://github.com/morozzz174/clipmayker
