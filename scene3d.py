@@ -357,17 +357,52 @@ for n, sc in enumerate(data["scenes"]):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     s = bpy.context.scene
     s.render.fps = 24
-    for engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+    engine = os.environ.get("CLIPMAKER_BLENDER_ENGINE", "").strip().lower()
+    if engine == "workbench":
+        default_h = 960
+        s.render.engine = "BLENDER_WORKBENCH"
+        sh = s.display.shading
+        sh.light, sh.color_type = "STUDIO", "MATERIAL"
+        sh.show_shadows, sh.show_cavity = True, True
         try:
-            s.render.engine = engine
-            break
-        except TypeError:
+            s.display.render_aa = "8"
+        except Exception:
             pass
-    s.eevee.taa_render_samples = 16
-    if hasattr(s.eevee, "use_gtao"):
-        s.eevee.use_gtao = True
+    elif engine == "cycles":
+        default_h = 480
+        s.render.engine = "CYCLES"
+        s.cycles.device = "CPU"
+        s.cycles.samples = max(4, int(os.environ.get("CLIPMAKER_CYCLES_SAMPLES", "12") or 12))
+        s.cycles.use_adaptive_sampling = True
+        s.cycles.adaptive_threshold = .12
+        try:
+            s.cycles.use_denoising = True
+        except Exception:
+            pass
+        try:
+            s.render.image_settings.file_format = "PNG"
+        except Exception:
+            pass
+    else:
+        for candidate in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+            try:
+                s.render.engine = candidate
+                break
+            except TypeError:
+                pass
+        legacy = s.render.engine == "BLENDER_EEVEE"
+        default_h = 960 if legacy else 1280
+        s.eevee.taa_render_samples = max(4, int(os.environ.get(
+            "CLIPMAKER_EEVEE_SAMPLES", "4" if legacy else "16") or 4))
+        if hasattr(s.eevee, "use_gtao"):
+            s.eevee.use_gtao = True
     s.view_settings.view_transform = "Standard"
-    s.render.resolution_x, s.render.resolution_y = 720, 1280
+    try:
+        h = int(os.environ.get("CLIPMAKER_RENDER_HEIGHT", "") or default_h)
+    except ValueError:
+        h = default_h
+    h = max(240, min(1920, h))
+    s.render.resolution_x, s.render.resolution_y = (h * 9 // 16) // 2 * 2, h
     s.world = bpy.data.worlds.new("w")
     s.world.use_nodes = True
     bg = s.world.node_tree.nodes["Background"]
@@ -417,6 +452,13 @@ for n, sc in enumerate(data["scenes"]):
         else:
             target = Vector((0, 0, 1.5))
             cam.location = (2.2 * (k - .5) * (-1) ** n, -13 + 2 * k, 3.2)
+        hero = chars[sp][0].get("action")
+        since = t - sc["duration"] * .35
+        if hero in ONCE and since > 0:  # резкий наезд на трюк
+            z = min(since / .25, 1)
+            goal = Vector((chars[sp][1].location.x, 0, .7 if hero == "fall" else 1.6))
+            target = target.lerp(goal, z)
+            cam.location = cam.location.lerp(Vector((goal.x * 1.3, -6.5, 2.6)), z)
         cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
         s.render.filepath = os.path.join(out, "s%03d" % n, "%05d.png" % f)
         bpy.ops.render.render(write_still=True)

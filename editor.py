@@ -699,13 +699,14 @@ class AiMovieDialog(QDialog):
     def __init__(self, parent=None, default_voice=None):
         super().__init__(parent)
         self.setWindowTitle("🎬 Создать ИИ-ролик 3D")
-        self.resize(620, 470)
+        self.resize(620, 520)
         self._render = False
         lay = QVBoxLayout(self)
         info = QLabel("Вставьте готовый промт или опишите тему. ИИ придумает связную историю: "
                       "речь, действия и эмоции героев, звуки, фон и музыку, затем озвучит реплики, "
                       "добавит звуковое сопровождение и соберёт 3D-мультфильм.\n"
-                      "Для готового видео нужен установленный Blender; без него сохранится сценарий.")
+                      "Если Blender не установлен, при запуске ролика программа сама предложит "
+                      "скачать и установить его.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
                            "border-radius:6px; padding:7px;")
@@ -731,9 +732,21 @@ class AiMovieDialog(QDialog):
         self._vname.addItems(list(core.VOICES))
         if default_voice in core.VOICES:
             self._vname.setCurrentText(default_voice)
-        self._vname.setToolTip("Голос озвучки реплик (edge-tts, нужен интернет)")
+        self._vname.setToolTip("Голос озвучки реплик: офлайн-голоса Windows (запасной — edge-tts)")
         row.addWidget(self._vname, 1)
         lay.addLayout(row)
+        blender = make3d.find_blender(optional=True)
+        if blender:
+            bl_text = f"Blender найден: {os.path.dirname(blender)}"
+            bl_style = "color:#8fd694; background:#1e3226; border:1px solid #32603b;"
+        else:
+            bl_text = ("Blender не установлен — при нажатии «Создать ролик» предложу скачать "
+                       "и установить его автоматически (~400 МБ, без прав администратора).")
+            bl_style = "color:#f0c36b; background:#352c1d; border:1px solid #69522b;"
+        bl = QLabel(bl_text)
+        bl.setWordWrap(True)
+        bl.setStyleSheet(bl_style + " border-radius:6px; padding:7px;")
+        lay.addWidget(bl)
         hint = QLabel("«Только сценарий» — быстро и без Blender: сохранит .txt и .json. "
                       "«Создать ролик» — озвучка, звук, 3D-рендер и готовый MP4 в папке "
                       "ClipMaker\\ai_movies.")
@@ -2399,6 +2412,29 @@ class Main(QMainWindow):
         prompt, seconds, voice_label, do_render = dlg.values()
         if not prompt:
             return
+        need_install = False
+        if do_render and not make3d.find_blender(optional=True):
+            box = QMessageBox(self)
+            box.setWindowTitle("Для ролика нужен Blender")
+            box.setIcon(QMessageBox.Question)
+            box.setText("Blender не установлен. Скачать и установить его сейчас?")
+            box.setInformativeText(
+                f"Программа сама скачает Blender {make3d.BLENDER_VERSION} LTS (~400 МБ), проверит контрольную сумму "
+                "и распакует в папку пользователя — права администратора не нужны. "
+                "Потребуется около 2.6 ГБ свободного места; установка начнётся сразу. "
+                "Можно также сохранить только сценарий без Blender.")
+            b_install = box.addButton("Скачать и установить", QMessageBox.AcceptRole)
+            b_script = box.addButton("Только сценарий", QMessageBox.ActionRole)
+            b_cancel = box.addButton("Отмена", QMessageBox.RejectRole)
+            box.setDefaultButton(b_install)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is b_install:
+                need_install = True
+            elif clicked is b_script:
+                do_render = False
+            else:
+                return
         pref = self.ai_prov.currentText()
         model = self.model.text().strip()
         if pref in core.API_PROVIDERS:
@@ -2415,12 +2451,22 @@ class Main(QMainWindow):
         out_path = os.path.join(out_dir, "ai_movie_" + time.strftime("%Y%m%d_%H%M%S") + ".mp4")
         self._begin_stoppable()
         mode = "ролик" if do_render else "только сценарий"
-        self.status.setText(f"ИИ-ролик: придумываю сценарий по промту ({mode})…")
-        self.add_log(f"🎬 ИИ-ролик по промту/теме ({mode}): «{prompt[:160]}»")
+        if need_install:
+            self.status.setText(f"ИИ-ролик: скачиваю и устанавливаю Blender {make3d.BLENDER_VERSION} LTS (~400 МБ)…")
+            self.add_log(f"Установка Blender {make3d.BLENDER_VERSION} LTS в папку пользователя (без прав администратора)…")
+        else:
+            self.status.setText(f"ИИ-ролик: придумываю сценарий по промту ({mode})…")
+        self.add_log(f"ИИ-ролик по промту/теме ({mode}): «{prompt[:160]}»")
 
         def work():
+            log, prog = self.bus.msg.emit, self.bus.prog.emit
+            base, span = (15, .85) if need_install else (0, 1.)
+            if need_install:
+                make3d.install_blender(log=log, progress=lambda p: prog(int(p * .15)),
+                                       stop_event=self._stop)
+                log("Blender установлен — продолжаю ИИ-ролик.")
             return make3d.make_topic(prompt, seconds, voice, chat, out_path, render=do_render,
-                                     log=self.bus.msg.emit, progress=self.bus.prog.emit,
+                                     log=log, progress=lambda p: prog(int(base + p * span)),
                                      stop_event=self._stop)
 
         self.bg(work, self.movie_done)

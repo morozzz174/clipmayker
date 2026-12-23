@@ -1,7 +1,7 @@
 """3D-ролик по речи из видео/аудио. Положить рядом с app.py и scene3d.py.
 python make3d.py ролик.mp4 [--ai groq|openrouter|cohere|ollama|auto] [--start 0 --end 60]
 python make3d.py ролик.mp4 --script-only   # только ИИ-сценарий (.json + .txt), без Blender"""
-import argparse, glob, json, math, os, re, shutil, subprocess, tempfile, threading, time, wave
+import argparse, glob, hashlib, json, math, os, re, shutil, subprocess, tempfile, threading, time, urllib.request, wave, zipfile
 from array import array
 import app as core
 import vision
@@ -11,6 +11,10 @@ LOCS = {"park": "парк лес природ дач отдых", "street": "у�
         "workshop": "труб металл завод цех", "office": "офис договор отчет отчёт клиент работ"}
 ACTS = ("walk", "talk", "wave", "stand", "sit", "run", "jump", "fall",
         "punch", "pickup", "throw", "scared", "lie")
+STUNTS = {"fall": ("БУМ!", "sine=f=70:d=0.5,volume=4"),
+          "punch": ("БАЦ!", "anoisesrc=d=0.2:c=brown,volume=3"),
+          "jump": ("ОП!", "aevalsrc=0.5*sin(2*PI*(300*t+900*t*t)):d=0.4"),
+          "scared": ("ОЙ!", "aevalsrc=0.4*sin(2*PI*(900*t-700*t*t)):d=0.4")}
 EMOTIONS = ("neutral", "happy", "sad", "surprised", "angry", "scared", "determined")
 AMBIENT = {
     "park": "птицы, ветер в листве", "street": "гул машин, шаги прохожих",
@@ -75,6 +79,23 @@ def valid(sc):
                 and all(c["action"] in ACTS for c in sc["characters"]))
     except (KeyError, TypeError):
         return False
+
+
+def stunt_hero(sc):
+    chars = sc.get("characters") or []
+    return 1 if str(sc.get("focus")) == "1" and len(chars) > 1 else 0
+
+
+def stunt_reactions(scenes):
+    """Второй герой пугается, когда первый персонаж делает трюк."""
+    for sc in scenes:
+        chars = sc.get("characters") or []
+        if len(chars) < 2:
+            continue
+        hero = stunt_hero(sc)
+        if chars[hero].get("action") in STUNTS and chars[1 - hero].get("action") in ("stand", "talk"):
+            chars[1 - hero]["action"] = "scared"
+    return scenes
 
 
 def normalize(sc, text, i, start, end):
@@ -563,15 +584,15 @@ def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None):
     return audio, cap
 
 
-def _run_tool(cmd, cwd=None, label="", stop_event=None):
+def _run_tool(cmd, cwd=None, label="", stop_event=None, env=None):
     core.check_stop_event(stop_event)
     if stop_event is None:
-        p = subprocess.run(cmd, cwd=cwd)
+        p = subprocess.run(cmd, cwd=cwd, env=env)
         if p.returncode:
             raise RuntimeError(f"{label}: код {p.returncode}")
         return
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out:
-        p = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, env=env,
                              creationflags=getattr(core, "NOWIN", 0))
         while p.poll() is None:
             if stop_event.is_set():
@@ -598,9 +619,25 @@ def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
     with open(job, "w", encoding="utf-8") as f:
         json.dump({"fps": fps, "scenes": scenes}, f, ensure_ascii=False)
     here = os.path.dirname(os.path.abspath(__file__))
-    _run_tool([blender, "-b", "--factory-startup", "--python-exit-code", "1",
-               "-P", os.path.join(here, "scene3d.py"), "--", job, wd],
-              cwd=here, label="Blender", stop_event=stop_event)
+    cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1",
+           "-P", os.path.join(here, "scene3d.py"), "--", job, wd]
+    forced = os.environ.get("CLIPMAKER_BLENDER_ENGINE", "").strip().lower()
+    engines = [forced] if forced else ["eevee", "cycles"]
+    for idx, eng in enumerate(engines):
+        env = os.environ.copy()
+        env["CLIPMAKER_BLENDER_ENGINE"] = eng
+        try:
+            _run_tool(cmd, cwd=here, label="Blender", stop_event=stop_event, env=env)
+            if idx:
+                log(f"Blender отрендерил сцены через {eng} (адаптивный движок).")
+            break
+        except core.StopRequested:
+            raise
+        except RuntimeError as e:
+            if idx == len(engines) - 1:
+                raise RuntimeError(f"{e}\nДвижок {eng} не смог выполнить рендер на этом ПК.") from None
+            nxt = engines[idx + 1]
+            log(f"Blender: движок {eng} не подошёл ({str(e).splitlines()[0][:150]}) — пробую {nxt}…")
     n = len(scenes)
     parts = []
     for i, sc in enumerate(scenes):
@@ -614,9 +651,21 @@ def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
     with open(os.path.join(wd, "list.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(parts))
     log("Сборка ролика: видео + озвучка + звук + субтитры…")
+    vf = f"subtitles={os.path.basename(cap)}:force_style='FontSize=14,MarginV=40'"
+    fx, offset = [], 0.0
+    for sc in scenes:
+        act = (sc.get("characters") or [{}])[stunt_hero(sc)].get("action")
+        if act in STUNTS:
+            t0 = float(sc.get("start", offset))
+            fx.append((t0 + float(sc["duration"]) * .35 + (.5 if act == "fall" else 0),
+                       STUNTS[act][0]))
+        offset = float(sc.get("start", offset)) + float(sc["duration"])
+    if fx:
+        core.write_srt(os.path.join(wd, "fx.srt"), [(t, t + .8, word) for t, word in fx])
+        vf += ",subtitles=fx.srt:force_style='FontSize=30,Alignment=6,MarginV=60,Outline=3,PrimaryColour=&H00FFFF&'"
     _run_tool([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-i", audio,
                "-map", "0:v", "-map", "1:a",
-               "-vf", f"subtitles={os.path.basename(cap)}:force_style='FontSize=14,MarginV=40'",
+               "-vf", vf,
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
                "-c:a", "aac", "-b:a", "160k", "-shortest", output],
               cwd=wd, label="ffmpeg", stop_event=stop_event)
@@ -630,6 +679,7 @@ def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=
     progress = progress or (lambda p: None)
     progress(3)
     data = topic_plan(prompt, seconds, chat, log=log)
+    stunt_reactions(data.get("scenes") or [])
     core.check_stop_event(stop_event)
     base = script_base or (os.path.splitext(os.path.abspath(out_base))[0] + "_script")
     jp, tp = save_script(base, data)
@@ -659,12 +709,176 @@ def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=
     return res
 
 
-def find_blender():
-    found = shutil.which("blender") or next(iter(sorted(glob.glob(
-        r"C:\Program Files\Blender Foundation\*\blender.exe"), reverse=True)), None)
-    if not found:
-        raise RuntimeError("Не найден Blender. Установите: winget install BlenderFoundation.Blender")
+BLENDER_VERSION = "3.6.23"
+BLENDER_ZIP_NAME = f"blender-{BLENDER_VERSION}-windows-x64.zip"
+BLENDER_ZIP_URL = f"https://download.blender.org/release/Blender3.6/{BLENDER_ZIP_NAME}"
+BLENDER_SHA256 = "e3296eba7eab32c2e5182459ec7614af32224eee2bd32c9d0a08ffd751c54f3b"
+BLENDER_ZIP_SIZE = 388356346
+
+
+def _blender_roots():
+    local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(local, "Programs", "Blender")
+
+
+def find_blender(optional=False):
+    candidates = []
+    exact = os.path.join(_blender_roots(), f"blender-{BLENDER_VERSION}-windows-x64", "blender.exe")
+    if os.path.isfile(exact):
+        candidates.append(exact)
+    w = shutil.which("blender")
+    if w:
+        candidates.append(w)
+    for pat in (os.path.join(_blender_roots(), "*", "blender.exe"),
+                os.path.join(_blender_roots(), "blender.exe"),
+                r"C:\Program Files\Blender Foundation\*\blender.exe"):
+        candidates.extend(sorted(glob.glob(pat), reverse=True))
+    found = next((p for p in candidates if os.path.isfile(p)), None)
+    if not found and not optional:
+        raise RuntimeError("Не найден Blender. Установите его кнопкой в программе "
+                           "или скачайте с https://www.blender.org/download/")
     return found
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(2 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _download_blender(part, log, progress, stop_event):
+    last = None
+    for attempt in range(1, 5):
+        core.check_stop_event(stop_event)
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        req = urllib.request.Request(BLENDER_ZIP_URL, headers={"User-Agent": "ClipMaker/1.0"})
+        if have:
+            req.add_header("Range", f"bytes={have}-")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                code = getattr(r, "status", 200) or 200
+                clen = int(r.headers.get("Content-Length") or 0)
+                if have and code != 206:
+                    have, mode, total = 0, "wb", clen
+                else:
+                    mode, total = ("ab" if have else "wb"), have + clen
+                log(f"Скачивание Blender {BLENDER_VERSION}: {total / 1048576:.0f} МБ…")
+                last_mark = -1
+                with open(part, mode) as f:
+                    while True:
+                        core.check_stop_event(stop_event)
+                        block = r.read(1024 * 1024)
+                        if not block:
+                            break
+                        f.write(block)
+                        have += len(block)
+                        if total:
+                            pct = min(100, int(have * 100 / total))
+                            progress(int(pct * .6))
+                            if pct // 10 != last_mark:
+                                last_mark = pct // 10
+                                log(f"Blender: {have / 1048576:.0f}/{total / 1048576:.0f} МБ ({pct}%)")
+                got = os.path.getsize(part)
+                if got < BLENDER_ZIP_SIZE or (total and got < total):
+                    raise IOError(f"недокачано {got} из {max(total, BLENDER_ZIP_SIZE)} байт")
+                return got
+        except core.StopRequested:
+            raise
+        except Exception as e:
+            last = e
+            log(f"Скачивание Blender: попытка {attempt}/4 — {str(e)[:140]}")
+            if attempt < 4:
+                core.wait_stoppable(2 * attempt, stop_event)
+    raise RuntimeError(f"Не удалось скачать Blender: {last}")
+
+
+def install_blender(log=None, progress=None, stop_event=None):
+    """Скачать и распаковать Blender LTS в папку пользователя (без прав админа)."""
+    log = log or print
+    progress = progress or (lambda p: None)
+    found = find_blender(optional=True)
+    if found:
+        log(f"Blender уже установлен: {found}")
+        progress(100)
+        return found
+    root = _blender_roots()
+    os.makedirs(root, exist_ok=True)
+    need = 2600 * 1024 * 1024
+    free = shutil.disk_usage(root).free
+    if free < need:
+        raise RuntimeError(f"Для установки Blender нужно ~2.6 ГБ свободно, есть {free / 1048576:.0f} МБ")
+    cache = os.path.join(tempfile.gettempdir(), "ClipMaker")
+    os.makedirs(cache, exist_ok=True)
+    zip_path, part = os.path.join(cache, BLENDER_ZIP_NAME), os.path.join(cache, BLENDER_ZIP_NAME + ".part")
+    good = False
+    if os.path.exists(zip_path):
+        log("Проверяю уже скачанный архив Blender…")
+        progress(55)
+        if _sha256_file(zip_path).lower() == BLENDER_SHA256:
+            good = True
+        else:
+            os.remove(zip_path)
+    if not good:
+        _download_blender(part, log, progress, stop_event)
+        core.check_stop_event(stop_event)
+        log("Проверяю контрольную сумму Blender…")
+        progress(62)
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+        os.replace(part, zip_path)
+        if _sha256_file(zip_path).lower() != BLENDER_SHA256:
+            os.remove(zip_path)
+            raise RuntimeError("Архив Blender повреждён (SHA256 не совпал) — попробуйте установить ещё раз")
+    core.check_stop_event(stop_event)
+    log("Распаковка Blender (около 1 ГБ)…")
+    progress(64)
+    extract = os.path.join(root, ".extract")
+    shutil.rmtree(extract, ignore_errors=True)
+    os.makedirs(extract, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as z:
+        infos = z.infolist()
+        for idx, info in enumerate(infos, 1):
+            core.check_stop_event(stop_event)
+            z.extract(info, extract)
+            if idx % 80 == 0 or idx == len(infos):
+                progress(64 + int(26 * idx / max(1, len(infos))))
+    exe = None
+    for dirpath, _dirs, files in os.walk(extract):
+        if "blender.exe" in files:
+            exe = os.path.join(dirpath, "blender.exe")
+            break
+    if not exe:
+        shutil.rmtree(extract, ignore_errors=True)
+        raise RuntimeError("В архиве Blender не найден blender.exe")
+    dest = os.path.join(root, f"blender-{BLENDER_VERSION}-windows-x64")
+    src_dir = os.path.dirname(exe)
+    progress(91)
+    if os.path.abspath(src_dir) != os.path.abspath(dest):
+        shutil.rmtree(dest, ignore_errors=True)
+        shutil.move(src_dir, dest)
+    shutil.rmtree(extract, ignore_errors=True)
+    exe = os.path.join(dest, "blender.exe")
+    if not os.path.isfile(exe):
+        exe = next((p for p in glob.glob(os.path.join(root, "*", "blender.exe"))), None)
+    if not exe or not os.path.isfile(exe):
+        raise RuntimeError("Blender распакован, но blender.exe не найден")
+    log("Проверяю установленный Blender…")
+    progress(94)
+    try:
+        p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60,
+                           creationflags=getattr(core, "NOWIN", 0))
+        if p.returncode == 0 and p.stdout.strip():
+            log("Установлен " + p.stdout.strip().splitlines()[0])
+    except Exception as e:
+        log(f"Blender установлен, но проверка версии не удалась: {e}")
+    try:
+        os.remove(zip_path)
+    except OSError:
+        pass
+    progress(100)
+    return exe
 
 
 def movie_chat(preferred=None, model="", key="", log=None, stop_event=None, per_try=20):
@@ -833,6 +1047,7 @@ def main():
             except Exception as e:
                 print("Кадры не разобраны, сцена", i + 1, e)
         scenes.append(normalize(sc, text, i, cuts[i] - begin, cuts[i + 1] - begin))
+    stunt_reactions(scenes)
 
     here = os.path.dirname(os.path.abspath(__file__))
     source, output = os.path.abspath(a.source), os.path.abspath(a.out)
@@ -865,12 +1080,31 @@ def main():
             f.write("\n".join(parts))
         core.write_srt(os.path.join(wd, "cap.srt"),
                        [(max(0, s[0] - begin), min(s[1], finish) - begin, s[2]) for s in segs])
-        subprocess.run([ffmpeg, "-y", "-f", "concat", "-i", "list.txt",
-                        "-ss", str(begin), "-t", str(finish - begin), "-i", source,
-                        "-map", "0:v", "-map", "1:a:0",
-                        "-vf", "subtitles=cap.srt:force_style='FontSize=14,MarginV=40'",
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                        "-shortest", output], cwd=wd, check=True)
+        fx = []  # (время, подпись, звук)
+        for i, sc in enumerate(scenes):
+            act = (sc.get("characters") or [{}])[stunt_hero(sc)].get("action")
+            if act in STUNTS:
+                fx.append((cuts[i] - begin + sc["duration"] * .35 + (.5 if act == "fall" else 0),
+                           *STUNTS[act]))
+        vfilter = "subtitles=cap.srt:force_style='FontSize=14,MarginV=40'"
+        if fx:
+            core.write_srt(os.path.join(wd, "fx.srt"), [(t, t + .8, word) for t, word, _ in fx])
+            vfilter += ",subtitles=fx.srt:force_style='FontSize=30,Alignment=6,MarginV=60,Outline=3,PrimaryColour=&H00FFFF&'"
+        cmd = [ffmpeg, "-y", "-f", "concat", "-i", "list.txt",
+               "-ss", str(begin), "-t", str(finish - begin), "-i", source]
+        if fx:
+            mix, labels = [], ""
+            for n, (t, _word, sound) in enumerate(fx):
+                cmd += ["-f", "lavfi", "-i", sound]
+                mix.append(f"[{n + 2}:a]adelay={int(t * 1000)}:all=1[f{n}]")
+                labels += f"[f{n}]"
+            mix.append("[0:v]" + vfilter + "[v]")
+            mix.append(labels + f"amix=inputs={len(fx) + 1}:duration=first:normalize=0,alimiter[a]")
+            cmd += ["-filter_complex", ";".join(mix), "-map", "[v]", "-map", "[a]"]
+        else:
+            cmd += ["-map", "0:v", "-map", "1:a:0", "-vf", vfilter]
+        subprocess.run(cmd + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                              "-shortest", output], cwd=wd, check=True)
     print("Готово:", output)
 
 

@@ -62,7 +62,7 @@ MIN_FREE_DOWNLOAD_GB = 0.5     # минимум свободного места 
 MIN_FREE_RENDER_GB = 0.25      # минимум свободного места перед рендером
 DOWNLOADS_KEEP_DAYS = 7        # старше — автоудаление при следующем скачивании
 DOWNLOADS_MAX_GB = 3.0         # общий лимит папки загрузок
-APP_VERSION = "1.5.0"          # версия программы (держать в согласии с файлом VERSION)
+APP_VERSION = "1.5.1"          # версия программы (держать в согласии с файлом VERSION)
 VERSION_URL = "https://raw.githubusercontent.com/morozzz174/clipmayker/main/VERSION"
 
 
