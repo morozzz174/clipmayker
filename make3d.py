@@ -1,7 +1,8 @@
 """3D-ролик по речи из видео/аудио. Положить рядом с app.py и scene3d.py.
 python make3d.py ролик.mp4 [--ai groq|openrouter|cohere|ollama|auto] [--start 0 --end 60]
 python make3d.py ролик.mp4 --script-only   # только ИИ-сценарий (.json + .txt), без Blender"""
-import argparse, glob, json, os, re, shutil, subprocess, tempfile
+import argparse, glob, json, math, os, re, shutil, subprocess, tempfile, threading, time, wave
+from array import array
 import app as core
 import vision
 
@@ -178,17 +179,595 @@ def save_script(base, data):
     return base + ".json", txt
 
 
+TOPIC_FALLBACK = [
+    "Герой отправляется в путь навстречу приключению.",
+    "На пути возникает неожиданное препятствие.",
+    "Приходится проявить смелость и находчивость.",
+    "На помощь приходят верные друзья.",
+    "Всё меняется к лучшему в самый нужный момент.",
+    "Герой понимает, что главное — не сдаваться.",
+    "И тогда история приходит к счастливому финалу!",
+]
+
+
+def topic_direct(prompt, seconds, chat):
+    """Сценарий самостоятельного 3D-ролика по промту/теме (без исходного видео)."""
+    n = max(3, min(8, round(seconds / 4)))
+    system = (
+        'Ты сценарист, режиссёр и звукорежиссёр короткометражного 3D-мультфильма. '
+        f'По идее/промту пользователя придумай ЦЕЛЬНУЮ историю на ~{seconds} секунд '
+        f'РОВНО из {n} сцен. Верни ТОЛЬКО JSON без пояснений:\n'
+        '{"title":"название ролика","style":"краткое описание визуального стиля",'
+        '"voice":"голос рассказчика или персонажа",'
+        '"scenes":[{"duration":5,"speech":"реплика или закадровый текст сцены, 1-2 коротких предложения по-русски",'
+        '"location":"park|street|room|warehouse|workshop|office",'
+        '"shot":"wide|close","focus":0,'
+        '"characters":[{"action":"walk|talk|wave|stand|sit|run|jump|fall|punch|pickup|throw|scared|lie",'
+        '"emotion":"neutral|happy|sad|surprised|angry|scared|determined"}],'
+        '"sfx":["1-4 слышимых звука действия/предмета по-русски: шаги, скрип двери, звон стекла, удар"],'
+        '"ambient":"фоновый звук локации","music":"настроение музыки"}]}.\n'
+        f'Правила: сцен РОВНО {n}; сумма duration примерно {seconds} секунд (обычно 3-7 с на сцену); '
+        'в КАЖДОЙ сцене обязательно есть непустой speech на русском, связанный с историей; '
+        'история должна быть последовательной: начало, развитие, кульминация и финал; '
+        'персонажей от 1 до 2; действия и эмоции должны совпадать со смыслом speech; '
+        'звуки sfx/ambient/music должны соответствовать происходящему; '
+        'локацию меняй только при смене места действия; wide и close чередуй.'
+    )
+    user = f"Идея/промт пользователя:\n{prompt[:5000]}\n\nДлительность: ~{seconds} с. Сцен: {n}."
+    d = core.parse_json(chat(system, user))
+    if isinstance(d, list):
+        d = {"scenes": d}
+    if not isinstance(d, dict):
+        return {}
+    scenes = d.get("scenes")
+    if isinstance(scenes, dict):
+        scenes = [scenes]
+    return {"title": str(d.get("title") or "").strip()[:120],
+            "style": str(d.get("style") or "").strip()[:200],
+            "voice": str(d.get("voice") or "").strip()[:120],
+            "scenes": scenes if isinstance(scenes, list) else []}
+
+
+def _topic_speeches(prompt, n):
+    topic = " ".join(str(prompt).split())
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", topic) if s.strip()]
+    out = []
+    for i in range(n):
+        if sentences and len(sentences) >= n:
+            a = int(i * len(sentences) / n)
+            b = len(sentences) if i == n - 1 else int((i + 1) * len(sentences) / n)
+            speech = " ".join(sentences[a:b]).strip()
+        elif i < len(sentences):
+            speech = sentences[i]
+        else:
+            speech = TOPIC_FALLBACK[(i - len(sentences)) % len(TOPIC_FALLBACK)]
+        out.append(speech or TOPIC_FALLBACK[i % len(TOPIC_FALLBACK)])
+    return out, topic
+
+
+def topic_plan(prompt, seconds, chat=None, log=None):
+    """План ролика по идее: ИИ-сценарий, а при сбое — связные сцены по правилам."""
+    log = log or (lambda m: None)
+    prompt = " ".join(str(prompt or "").split())
+    if not prompt:
+        raise ValueError("Введите промт или тему ролика")
+    seconds = max(4.0, min(120.0, float(seconds or 20.0)))
+    n = max(3, min(8, round(seconds / 4)))
+    raw = {}
+    if chat:
+        try:
+            raw = topic_direct(prompt, seconds, chat)
+        except Exception as e:
+            log(f"ИИ не составил сценарий ({e}), использую правила.")
+            raw = {}
+    ai_scenes = raw.get("scenes") if isinstance(raw, dict) else []
+    if not isinstance(ai_scenes, list):
+        ai_scenes = []
+    fallback_speeches, topic = _topic_speeches(prompt, n)
+    rows = []
+    for i in range(n):
+        r = ai_scenes[i] if i < len(ai_scenes) and isinstance(ai_scenes[i], dict) else {}
+        speech = next((str(r.get(k)).strip() for k in ("speech", "text", "narration", "voiceover", "line")
+                       if str(r.get(k) or "").strip()), "")
+        if not speech:
+            speech = fallback_speeches[i]
+        dur = 0.0
+        for k in ("duration", "seconds", "dur"):
+            try:
+                if float(r.get(k) or 0) > 0:
+                    dur = float(r[k])
+                    break
+            except (TypeError, ValueError):
+                pass
+        if dur <= 0:
+            dur = seconds / n
+        rows.append([r, speech, max(2.0, min(12.0, dur))])
+    total = sum(x[2] for x in rows) or 1.0
+    factor = seconds / total
+    for x in rows:
+        x[2] = max(2.0, min(10.0, x[2] * factor))
+    scenes = []
+    t = 0.0
+    for i, (r, speech, dur) in enumerate(rows):
+        end = t + dur
+        scenes.append(normalize(r, speech, i, t, end))
+        t = end
+    short = topic[:70].rstrip(" .!?…")
+    return {"title": (str(raw.get("title") or "").strip()[:120] if isinstance(raw, dict) else "")
+                     or (short[:1].upper() + short[1:] if short else "ИИ-ролик"),
+            "style": (str(raw.get("style") or "").strip()[:200] if isinstance(raw, dict) else "")
+                     or "3D-мультфильм, выразительные персонажи, мягкий свет",
+            "voice": (str(raw.get("voice") or "").strip()[:120] if isinstance(raw, dict) else "")
+                     or "голос рассказчика",
+            "prompt": prompt, "source": "Промт: " + topic[:300],
+            "start": 0.0, "end": round(t, 2), "fps": 15, "scenes": scenes}
+
+
+SAMPLE_RATE = 44100
+
+
+def _decode_pcm(ffmpeg, mp3, stop_event=None):
+    core.check_stop_event(stop_event)
+    p = subprocess.run([ffmpeg, "-v", "error", "-i", mp3, "-f", "s16le", "-ac", "1",
+                        "-ar", str(SAMPLE_RATE), "-"], capture_output=True, check=True)
+    return p.stdout
+
+
+def _srt_sec(s):
+    h, m, rest = s.strip().replace(".", ",").split(":")
+    sec, ms = rest.split(",")
+    return int(h) * 3600 + int(m) * 60 + int(sec) + int(ms) / 1000.0
+
+
+def _read_srt(path):
+    try:
+        raw = open(path, encoding="utf-8-sig", errors="replace").read().replace("\r\n", "\n")
+    except OSError:
+        return []
+    out = []
+    for block in re.split(r"\n\s*\n", raw):
+        lines = [ln for ln in block.split("\n") if ln.strip()]
+        for k, ln in enumerate(lines):
+            if "-->" in ln:
+                a, b = ln.split("-->", 1)
+                text = " ".join(lines[k + 1:]).strip()
+                if text:
+                    try:
+                        out.append((_srt_sec(a), _srt_sec(b), text))
+                    except (ValueError, IndexError):
+                        pass
+                break
+    return out
+
+
+def _tone(buf, start, dur, freq, amp, decay=8.0, mod=None):
+    n = len(buf)
+    i0 = max(0, int(start * SAMPLE_RATE))
+    i1 = min(n, i0 + int(dur * SAMPLE_RATE))
+    for i in range(i0, i1):
+        t = (i - i0) / SAMPLE_RATE
+        env = min(1.0, t / 0.012) * (math.exp(-decay * t) if decay > 0 else
+                                     min(1.0, (dur - t) / 0.08))
+        if mod:
+            env *= 0.55 + 0.45 * math.sin(2 * math.pi * mod * t)
+        buf[i] += math.sin(2 * math.pi * freq * t) * amp * env
+
+
+def _noise_burst(buf, start, dur, amp, decay=6.0, lp=0.25):
+    n = len(buf)
+    i0 = max(0, int(start * SAMPLE_RATE))
+    i1 = min(n, i0 + int(dur * SAMPLE_RATE))
+    x = 13579 + i0
+    y = 0.0
+    for i in range(i0, i1):
+        t = (i - i0) / SAMPLE_RATE
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        y += lp * ((x / 1073741823.5 - 1.0) - y)
+        env = min(1.0, t / 0.012) * (math.exp(-decay * t) if decay > 0 else
+                                     min(1.0, (dur - t) / 0.08))
+        buf[i] += y * amp * env
+
+
+def _add_sfx(buf, text, start, seed):
+    s = str(text or "").lower()
+    if any(k in s for k in ("стекл", "glass", "бокал", "бутыл")):
+        for j, f in enumerate((1750, 2350, 3150)):
+            _tone(buf, start + j * .03, .45, f + seed * 37, .085, decay=10)
+    elif any(k in s for k in ("телефон", "звонок", "звон", "phone", "ring")):
+        for off in (0.0, 0.34):
+            _tone(buf, start + off, .24, 880 + seed * 11, .14, decay=3, mod=18)
+            _tone(buf, start + off, .24, 1320 + seed * 11, .055, decay=3, mod=18)
+    elif any(k in s for k in ("гром", "thunder")):
+        _noise_burst(buf, start, .95, .5, decay=1.4, lp=.03)
+        _tone(buf, start, .7, 52, .22, decay=2.0)
+    elif any(k in s for k in ("дожд", "rain")):
+        _noise_burst(buf, start, .9, .22, decay=0, lp=.08)
+    elif any(k in s for k in ("ветер", "свист", "wind", "whistle")):
+        _noise_burst(buf, start, .75, .28, decay=0, lp=.045)
+        _tone(buf, start + .12, .42, 520 + seed * 40, .045, decay=3, mod=7)
+    elif any(k in s for k in ("двер", "стук", "knock", "door")):
+        for off in (0.0, 0.16 if any(k in s for k in ("стук", "knock")) else .9):
+            if off < .8:
+                _tone(buf, start + off, .25, 82, .36, decay=13)
+                _noise_burst(buf, start + off, .08, .3, decay=20, lp=.4)
+    elif any(k in s for k in ("машин", "сигнал", "гудок", "car", "horn")):
+        _tone(buf, start, .36, 392, .11, decay=1, mod=1)
+        _tone(buf, start, .36, 494, .09, decay=1, mod=1)
+    elif any(k in s for k in ("шаг", "топот", "step", "foot")):
+        for j in range(4):
+            off = j * .17
+            _tone(buf, start + off, .12, 92 + seed * 3, .25, decay=22)
+            _noise_burst(buf, start + off, .05, .11, decay=32, lp=.5)
+    elif any(k in s for k in ("удар", "грохот", "упал", "punch", "hit", "crash")):
+        _tone(buf, start, .32, 68, .46, decay=11)
+        _noise_burst(buf, start, .18, .4, decay=13, lp=.3)
+    elif any(k in s for k in ("вдох", "испуг", "scared", "sigh")):
+        _noise_burst(buf, start, .48, .23, decay=0, lp=.14)
+    elif any(k in s for k in ("крик", "смех", "laugh", "shout")):
+        for j in range(3):
+            _tone(buf, start + j * .12, .14, 900 + j * 180 + seed * 20, .09, decay=4, mod=14)
+    else:
+        _tone(buf, start, .32, 620 + seed * 25, .11, decay=6)
+        _tone(buf, start, .32, 930 + seed * 25, .045, decay=6)
+
+
+def _mix_scene(sc, speech, index):
+    dur = float(sc.get("duration") or 4.0)
+    n = max(1, int(round(dur * SAMPLE_RATE)))
+    buf = [0.0] * n
+    amb = str(sc.get("ambient") or "").lower()
+    mus = str(sc.get("music") or "").lower()
+    amb_amp = .26 if any(k in amb for k in ("дожд", "rain")) else (.07 if "тишин" in amb else .16)
+    x = 2463534242 + index * 7919
+    y = 0.0
+    for i in range(n):
+        t = i / SAMPLE_RATE
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        y += .022 * ((x / 1073741823.5 - 1.0) - y)
+        buf[i] += y * amb_amp * (.7 + .3 * math.sin(2 * math.pi * .11 * t + index))
+    if any(k in amb for k in ("птиц", "bird")):
+        for k in range(max(1, int(dur * .8))):
+            _tone(buf, .4 + k * 1.25, .13, 1900 + 350 * (k % 3), .015, decay=12, mod=32)
+    minor = any(k in mus for k in ("тревог", "напряж", "страх", "печал", "груст", "тёмн", "темн", "драм", "тайн"))
+    root = 130.8 if any(k in mus for k in ("спокой", "тих", "нежн")) else 174.6
+    freqs = [root, root * (1.2 if minor else 1.26), root * 1.498]
+    for i in range(n):
+        t = i / SAMPLE_RATE
+        pad = (math.sin(2 * math.pi * freqs[0] * t) +
+               math.sin(2 * math.pi * freqs[1] * t) * .75 +
+               math.sin(2 * math.pi * freqs[2] * t) * .55)
+        env = .55 + .45 * math.sin(2 * math.pi * .09 * t + .3 * index)
+        buf[i] += pad * .018 * env
+    if speech:
+        off = int(.3 * SAMPLE_RATE)
+        m = min(len(speech), n - off)
+        for j in range(max(0, m)):
+            buf[off + j] += (speech[j] / 32768.0) * .95
+    items = sc.get("sfx") or []
+    if isinstance(items, str):
+        items = [items]
+    for j, item in enumerate(items[:3]):
+        start = .35 + j * .95
+        if start > dur - .25:
+            break
+        _add_sfx(buf, item, start, index + j)
+    raw = array("h", (int(max(-1.0, min(1.0, v)) * 32767) for v in buf))
+    return raw
+
+
+def _sapi_voice(voice):
+    v = str(voice or "").lower()
+    if any(k in v for k in ("dmitry", "pavel", "голос павел")):
+        return "Microsoft Pavel"
+    if any(k in v for k in ("svetlana", "irina", "светлана")):
+        return "Microsoft Irina"
+    if any(k in v for k in ("guy", "david", "mark")):
+        return "Microsoft David"
+    if "en-" in v or "jenny" in v or "zira" in v:
+        return "Microsoft Zira"
+    return "Microsoft Irina"
+
+
+def _sapi_tts(text, voice, wav_path, wd, log=None, stop_event=None):
+    """Офлайн-озвучка голосами Windows (System.Speech), если edge-tts недоступен."""
+    log = log or (lambda m: None)
+    tag = "sapi_" + str(abs(hash(text)) % 100000000)
+    text_path = os.path.join(wd, tag + ".txt")
+    ps_path = os.path.join(wd, tag + ".ps1")
+    with open(text_path, "w", encoding="utf-8-sig") as f:
+        f.write(text)
+    script = (
+        "param([string]$TextFile,[string]$Out,[string]$Voice)\n"
+        "Add-Type -AssemblyName System.Speech\n"
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
+        "try {\n"
+        "  $names = @($s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name })\n"
+        "  if ($names -contains $Voice) { $s.SelectVoice($Voice) }\n"
+        "  elseif ($names -contains 'Microsoft Irina') { $s.SelectVoice('Microsoft Irina') }\n"
+        "  elseif ($names.Count -gt 0) { $s.SelectVoice($names[0]) }\n"
+        "  $s.Rate = 0\n"
+        "  $s.Volume = 100\n"
+        "  $body = Get-Content -LiteralPath $TextFile -Raw -Encoding UTF8\n"
+        "  $s.SetOutputToWaveFile($Out)\n"
+        "  $s.Speak($body)\n"
+        "} finally { $s.Dispose() }\n"
+    )
+    with open(ps_path, "w", encoding="utf-8-sig") as f:
+        f.write(script)
+    if os.path.exists(wav_path):
+        os.remove(wav_path)
+    log(f"Озвучка Windows ({_sapi_voice(voice)}): {text[:60]}")
+    _run_tool(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path,
+               "-TextFile", text_path, "-Out", wav_path, "-Voice", _sapi_voice(voice)],
+              cwd=wd, label="Озвучка Windows", stop_event=stop_event)
+    if not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1000:
+        raise RuntimeError("Windows не создал файл озвучки")
+    return wav_path
+
+
+def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None):
+    """Озвучка реплик + фоновые шумы/музыка/эффекты → WAV и общий SRT."""
+    log = log or (lambda m: None)
+    scenes = data.get("scenes") or []
+    if not scenes:
+        raise RuntimeError("В сценарии нет сцен")
+    speeches, tts_srts = [], []
+    for i, sc in enumerate(scenes):
+        core.check_stop_event(stop_event)
+        speech = str(sc.get("speech") or "").strip()
+        if not speech:
+            raise RuntimeError(f"В сцене {i + 1} нет текста для озвучки")
+        log(f"Озвучка сцены {i + 1}/{len(scenes)}: {speech[:70]}")
+        srt = None
+        try:
+            wav = _sapi_tts(speech, voice, os.path.join(wd, f"v{i}.wav"), wd,
+                            log=log, stop_event=stop_event)
+            raw = _decode_pcm(ffmpeg, wav, stop_event)
+        except Exception as offline_err:
+            log(f"Озвучка Windows не сработала ({offline_err}), пробую edge-tts…")
+            mp3, srt_path = os.path.join(wd, f"v{i}.mp3"), os.path.join(wd, f"v{i}.srt")
+            try:
+                core.tts(speech, voice, mp3, srt_path, log=log, stop_event=stop_event)
+                raw = _decode_pcm(ffmpeg, mp3, stop_event)
+                srt = srt_path
+            except Exception as e:
+                raise RuntimeError(f"Не удалось озвучить сцену {i + 1}: {e}") from e
+        arr = array("h")
+        arr.frombytes(raw[:len(raw) // 2 * 2])
+        if not arr:
+            raise RuntimeError(f"Пустая озвучка сцены {i + 1}")
+        sc["duration"] = round(max(float(sc.get("duration") or 4.0),
+                                   len(arr) / SAMPLE_RATE + .7), 2)
+        speeches.append(arr)
+        tts_srts.append(srt)
+    audio, cap = os.path.join(wd, "movie_audio.wav"), os.path.join(wd, "cap.srt")
+    cues, t = [], 0.0
+    with wave.open(audio, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        for i, (sc, speech) in enumerate(zip(scenes, speeches)):
+            d = float(sc["duration"])
+            sc["start"], sc["end"] = round(t, 2), round(t + d, 2)
+            t += d
+            wf.writeframes(_mix_scene(sc, speech, i).tobytes())
+            offset = sc["start"] + .3
+            parsed = _read_srt(tts_srts[i]) if tts_srts[i] else []
+            if parsed:
+                for a, b, txt in parsed:
+                    if a < d - .1:
+                        cues.append((offset + a, offset + min(b, d - .15), txt))
+            else:
+                cues.append((offset, offset + len(speech) / SAMPLE_RATE, sc["speech"]))
+    core.write_srt(cap, cues)
+    return audio, cap
+
+
+def _run_tool(cmd, cwd=None, label="", stop_event=None):
+    core.check_stop_event(stop_event)
+    if stop_event is None:
+        p = subprocess.run(cmd, cwd=cwd)
+        if p.returncode:
+            raise RuntimeError(f"{label}: код {p.returncode}")
+        return
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out:
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                             creationflags=getattr(core, "NOWIN", 0))
+        while p.poll() is None:
+            if stop_event.is_set():
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=3)
+                raise core.StopRequested(f"{label} остановлен")
+            time.sleep(.2)
+        if p.returncode:
+            out.seek(0)
+            tail = "\n".join(out.read().splitlines()[-12:])
+            raise RuntimeError(f"{label}: код {p.returncode}\n{tail}")
+
+
+def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
+                 log=None, progress=None, stop_event=None):
+    log = log or (lambda m: None)
+    progress = progress or (lambda p: None)
+    os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
+    job = os.path.join(wd, "scenario.json")
+    with open(job, "w", encoding="utf-8") as f:
+        json.dump({"fps": fps, "scenes": scenes}, f, ensure_ascii=False)
+    here = os.path.dirname(os.path.abspath(__file__))
+    _run_tool([blender, "-b", "--factory-startup", "--python-exit-code", "1",
+               "-P", os.path.join(here, "scene3d.py"), "--", job, wd],
+              cwd=here, label="Blender", stop_event=stop_event)
+    n = len(scenes)
+    parts = []
+    for i, sc in enumerate(scenes):
+        d = float(sc["duration"])
+        fade = f"fade=in:d=0.3,fade=out:st={max(0, d - 0.3):.2f}:d=0.3,scale=1080:1920"
+        _run_tool([ffmpeg, "-y", "-framerate", str(fps), "-i", f"s{i:03d}/%05d.png",
+                   "-vf", fade, "-pix_fmt", "yuv420p", f"p{i}.mp4"],
+                  cwd=wd, label="ffmpeg", stop_event=stop_event)
+        parts.append(f"file 'p{i}.mp4'")
+        progress(32 + int(52 * (i + 1) / max(1, n)))
+    with open(os.path.join(wd, "list.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(parts))
+    log("Сборка ролика: видео + озвучка + звук + субтитры…")
+    _run_tool([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-i", audio,
+               "-map", "0:v", "-map", "1:a",
+               "-vf", f"subtitles={os.path.basename(cap)}:force_style='FontSize=14,MarginV=40'",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-b:a", "160k", "-shortest", output],
+              cwd=wd, label="ffmpeg", stop_event=stop_event)
+    progress(97)
+
+
+def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=True,
+               log=None, progress=None, stop_event=None):
+    """Полный цикл: промт/тема → ИИ-сценарий → озвучка/звук → 3D-рендер."""
+    log = log or print
+    progress = progress or (lambda p: None)
+    progress(3)
+    data = topic_plan(prompt, seconds, chat, log=log)
+    core.check_stop_event(stop_event)
+    base = script_base or (os.path.splitext(os.path.abspath(out_base))[0] + "_script")
+    jp, tp = save_script(base, data)
+    log(f"Сценарий сохранён: {tp}")
+    res = {"output": None, "script": jp, "txt": tp, "data": data}
+    if not render:
+        progress(100)
+        return res
+    try:
+        blender = find_blender()
+    except Exception as e:
+        raise RuntimeError(f"{e}\nСценарий сохранён: {tp}") from None
+    ffmpeg = core.tool("ffmpeg")
+    with tempfile.TemporaryDirectory(prefix="cm_ai_") as wd:
+        log("Озвучка реплик, фоновые звуки и музыка…")
+        audio, cap = build_topic_audio(data, voice, wd, ffmpeg, log=log, stop_event=stop_event)
+        core.check_stop_event(stop_event)
+        save_script(base, data)
+        progress(28)
+        log("Рендер 3D-сцен в Blender…")
+        render_topic(data["scenes"], int(data.get("fps", 15)), wd, audio, cap,
+                     os.path.abspath(out_base), blender, ffmpeg,
+                     log=log, progress=progress, stop_event=stop_event)
+    log(f"Готово: {os.path.abspath(out_base)}")
+    res["output"] = os.path.abspath(out_base)
+    progress(100)
+    return res
+
+
 def find_blender():
     found = shutil.which("blender") or next(iter(sorted(glob.glob(
         r"C:\Program Files\Blender Foundation\*\blender.exe"), reverse=True)), None)
     if not found:
-        raise SystemExit("Не найден Blender. Установите: winget install BlenderFoundation.Blender")
+        raise RuntimeError("Не найден Blender. Установите: winget install BlenderFoundation.Blender")
     return found
+
+
+def movie_chat(preferred=None, model="", key="", log=None, stop_event=None, per_try=20):
+    """Чат для ИИ-ролика: выбранный провайдер, затем быстрый Groq и остальные.
+
+    Зависший бесплатный маршрут (например, openrouter/free) обрывается по
+    таймауту и запрос продолжается на следующем доступном провайдере.
+    """
+    log = log or (lambda m: None)
+    cfg = core.load_cfg()
+    preferred = preferred or cfg.get("provider") or core.PROV_API
+    if preferred not in (core.PROV_API, core.PROV_GROQ, core.PROV_COHERE, core.PROV_OLLAMA):
+        preferred = core.PROV_OLLAMA
+    order = [preferred] + [p for p in (core.PROV_GROQ, core.PROV_API, core.PROV_COHERE,
+                                       core.PROV_OLLAMA) if p != preferred]
+    chain = []
+    for p in order:
+        if p == core.PROV_OLLAMA:
+            m, k = cfg.get("ollama_model") or core.default_ollama_model(), ""
+        else:
+            field, default = core.API_MODELS[p][:2]
+            m = model if (p == preferred and model) else (cfg.get(field) or default)
+            k = (key if (p == preferred and key) else "") or core.load_api_key(p)
+            if not k:
+                continue
+        chain.append((p, m, k))
+    url = cfg.get("ollama_url") or "http://localhost:11434"
+
+    def call_one(p, m, k, system, user, ev):
+        if p == core.PROV_OLLAMA:
+            return core.ollama_chat(url, m, system, user, timeout=per_try, stop_event=ev)
+        if p == core.PROV_API:
+            return core.openrouter_chat(m, system, user, k, timeout=per_try, stop_event=ev)
+        if p == core.PROV_GROQ:
+            return core.groq_chat(m, system, user, k, timeout=per_try, stop_event=ev)
+        return core.cohere_chat(m, system, user, k, timeout=per_try, stop_event=ev)
+
+    def chat(system, user):
+        errs = []
+        for p, m, k in chain:
+            core.check_stop_event(stop_event)
+            label = "Ollama" if p == core.PROV_OLLAMA else core.API_MODELS[p][3]
+            if p != core.PROV_OLLAMA:
+                cd = core.provider_cooldown(p)
+                if cd:
+                    errs.append(f"{label}: временно исключён ({cd['reason']})")
+                    continue
+            ev = threading.Event()
+
+            def watch(ev=ev):
+                end = time.monotonic() + per_try
+                while not ev.is_set():
+                    if stop_event is not None and stop_event.is_set():
+                        ev.set()
+                        return
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        ev.set()
+                        return
+                    ev.wait(min(.1, left))
+
+            threading.Thread(target=watch, daemon=True).start()
+            log(f"ИИ-сценарий: спрашиваю {label} ({m})…")
+            try:
+                out = call_one(p, m, k, system, user, ev)
+                core.check_stop_event(stop_event)
+                if out and out.strip():
+                    return out
+                errs.append(f"{label}: пустой ответ")
+            except core.StopRequested:
+                core.check_stop_event(stop_event)
+                errs.append(f"{label}: не ответил за {per_try} с")
+                log(f"⚠ {label} не ответил за {per_try} с — пробую следующего…")
+            except Exception as e:
+                core.check_stop_event(stop_event)
+                why = str(e).replace("\n", " ")[:160]
+                errs.append(f"{label}: {why}")
+                log(f"⚠ {label} недоступен: {why[:90]}")
+        raise RuntimeError("Все ИИ-провайдеры недоступны:\n• " + "\n• ".join(errs))
+
+    chat.last_provider = None
+    return chat
+
+
+def open_chat(choice):
+    cfg = core.load_cfg()
+    if choice == "auto":
+        choice = cfg.get("provider") or core.PROV_OLLAMA
+        if choice not in (core.PROV_GROQ, core.PROV_API, core.PROV_COHERE, core.PROV_OLLAMA):
+            choice = core.PROV_OLLAMA
+    prov = {"groq": core.PROV_GROQ, "openrouter": core.PROV_API,
+            "cohere": core.PROV_COHERE, "ollama": core.PROV_OLLAMA}.get(choice, choice)
+    if prov == core.PROV_OLLAMA:
+        model, key = cfg.get("ollama_model") or core.default_ollama_model(), ""
+    else:
+        field, default = core.API_MODELS[prov][:2]
+        model, key = cfg.get(field) or default, core.load_api_key(prov)
+    return core.make_chat(prov, model, key=key, on_switch=print)
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("source")
+    p.add_argument("source", nargs="?", help="видео/аудио для 3D-ролика по речи")
     p.add_argument("--ai", choices=["groq", "openrouter", "cohere", "ollama", "auto"], default="auto")
     p.add_argument("--speech", default="base")
     p.add_argument("--watch", choices=["groq", "openrouter", "cohere"])
@@ -198,7 +777,25 @@ def main():
     p.add_argument("--out", default="cartoon.mp4")
     p.add_argument("--script-out", help="база для сценария (.json и .txt); по умолчанию рядом с --out")
     p.add_argument("--script-only", action="store_true", help="только составить сценарий, без Blender/рендера")
+    p.add_argument("--topic", help="создать ИИ-ролик по промту/теме без исходного видео")
+    p.add_argument("--seconds", type=float, default=20, help="длительность ИИ-ролика по теме, секунд")
+    p.add_argument("--voice", default=list(core.VOICES)[0], help="голос озвучки для --topic")
     a = p.parse_args()
+    if a.topic:
+        base = os.path.splitext(os.path.abspath(a.out))[0]
+        voice = core.VOICES.get(a.voice, a.voice)
+        prov = {"groq": core.PROV_GROQ, "openrouter": core.PROV_API,
+                "cohere": core.PROV_COHERE, "ollama": core.PROV_OLLAMA}.get(a.ai)
+        if not prov:
+            prov = core.load_cfg().get("provider") or core.PROV_API
+        res = make_topic(a.topic, a.seconds, voice,
+                         movie_chat(prov, log=print), os.path.abspath(a.out),
+                         script_base=a.script_out or (base + "_script"),
+                         render=not a.script_only, log=print)
+        print("Готово:", res["output"] or res["txt"])
+        return
+    if not a.source:
+        p.error("укажите видеофайл или --topic \"промт/тема\"")
     segs = [s for s in core.transcribe_cached(a.source, a.speech) if s[1] > a.start and s[0] < a.end]
     if not segs:
         raise SystemExit("В этом отрезке не найдена речь.")
@@ -213,21 +810,8 @@ def main():
     texts = [" ".join(s[2] for s in g) for g in groups]
     plan = {}
     if a.ai:
-        cfg = core.load_cfg()
-        choice = a.ai
-        if choice == "auto":
-            choice = cfg.get("provider") or core.PROV_OLLAMA
-            if choice not in (core.PROV_GROQ, core.PROV_API, core.PROV_COHERE, core.PROV_OLLAMA):
-                choice = core.PROV_OLLAMA
-        prov = {"groq": core.PROV_GROQ, "openrouter": core.PROV_API,
-                "cohere": core.PROV_COHERE, "ollama": core.PROV_OLLAMA}.get(choice, choice)
-        if prov == core.PROV_OLLAMA:
-            model, key = cfg.get("ollama_model") or core.default_ollama_model(), ""
-        else:
-            field, default = core.API_MODELS[prov][:2]
-            model, key = cfg.get(field) or default, core.load_api_key(prov)
         try:
-            plan = direct(texts, core.make_chat(prov, model, key=key, on_switch=print))
+            plan = direct(texts, open_chat(a.ai))
             print(f"ИИ-сценарий: {len(plan.get('scenes', []))} сцен; "
                   f"название: {plan.get('title') or '(без названия)'}")
         except Exception as e:

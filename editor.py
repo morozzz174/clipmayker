@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDou
                                QTabWidget, QVBoxLayout, QWidget)
 
 import app as core
+import make3d
 
 FONTS = ["Arial", "Arial Black", "Impact", "Verdana", "Trebuchet MS", "Segoe UI"]
 COLORS = {"Белый": "&H00FFFFFF", "Жёлтый": "&H0000FFFF", "Оранжевый": "&H0000A5FF",
@@ -692,6 +693,83 @@ class TextDialog(QDialog):
         lay.addLayout(row)
 
 
+class AiMovieDialog(QDialog):
+    """Промт или тема для самостоятельного 3D-ролика, который придумывает ИИ."""
+
+    def __init__(self, parent=None, default_voice=None):
+        super().__init__(parent)
+        self.setWindowTitle("🎬 Создать ИИ-ролик 3D")
+        self.resize(620, 470)
+        self._render = False
+        lay = QVBoxLayout(self)
+        info = QLabel("Вставьте готовый промт или опишите тему. ИИ придумает связную историю: "
+                      "речь, действия и эмоции героев, звуки, фон и музыку, затем озвучит реплики, "
+                      "добавит звуковое сопровождение и соберёт 3D-мультфильм.\n"
+                      "Для готового видео нужен установленный Blender; без него сохранится сценарий.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
+                           "border-radius:6px; padding:7px;")
+        lay.addWidget(info)
+        lay.addWidget(QLabel("Промт или тема ролика:"))
+        self.prompt_edit = QPlainTextEdit()
+        self.prompt_edit.setPlaceholderText(
+            "Например: «Кот-детектив расследует кражу сметаны в ночном городе».\n"
+            "Или вставьте свой промт: стиль, герои, действие, настроение…")
+        self.prompt_edit.setStyleSheet("font-size:13px;")
+        lay.addWidget(self.prompt_edit, 1)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Длительность:"))
+        self._seconds = QSpinBox()
+        self._seconds.setRange(8, 60)
+        self._seconds.setSingleStep(2)
+        self._seconds.setValue(20)
+        self._seconds.setSuffix(" с")
+        self._seconds.setToolTip("Примерная длительность ролика; ИИ подберёт число сцен под неё")
+        row.addWidget(self._seconds)
+        row.addWidget(QLabel("Голос:"))
+        self._vname = QComboBox()
+        self._vname.addItems(list(core.VOICES))
+        if default_voice in core.VOICES:
+            self._vname.setCurrentText(default_voice)
+        self._vname.setToolTip("Голос озвучки реплик (edge-tts, нужен интернет)")
+        row.addWidget(self._vname, 1)
+        lay.addLayout(row)
+        hint = QLabel("«Только сценарий» — быстро и без Blender: сохранит .txt и .json. "
+                      "«Создать ролик» — озвучка, звук, 3D-рендер и готовый MP4 в папке "
+                      "ClipMaker\\ai_movies.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9fb0c4; font-size:11px;")
+        lay.addWidget(hint)
+        btns = QHBoxLayout()
+        b_script = QPushButton("📝 Только сценарий")
+        b_script.setToolTip("ИИ придумает историю и сохранит сценарий текстом и JSON — без озвучки и рендера")
+        b_script.clicked.connect(lambda: self._go(False))
+        b_create = QPushButton("🎬 Создать ролик")
+        b_create.setToolTip("ИИ придумает сценарий, озвучит реплики, сделает звуки/музыку\n"
+                            "и отрендерит 3D-видео в Blender")
+        b_create.clicked.connect(lambda: self._go(True))
+        b_cancel = QPushButton("Отмена")
+        b_cancel.clicked.connect(self.reject)
+        btns.addWidget(b_script)
+        btns.addStretch(1)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_create)
+        lay.addLayout(btns)
+
+    def _go(self, render):
+        if not self.prompt_edit.toPlainText().strip():
+            QMessageBox.information(self, "Нужен промт или тема",
+                                    "Вставьте промт или напишите тему ролика — без этого ИИ не поймёт, что придумывать.")
+            self.prompt_edit.setFocus()
+            return
+        self._render = bool(render)
+        self.accept()
+
+    def values(self):
+        return (self.prompt_edit.toPlainText().strip(), self._seconds.value(),
+                self._vname.currentText(), self._render)
+
+
 class LogDialog(QDialog):
     """Живой журнал фоновых действий с временем: скачивание, распознавание, ИИ, рендер."""
 
@@ -928,7 +1006,9 @@ class Main(QMainWindow):
         steps = QLabel("<b>Как сделать ролик:</b>&nbsp; <b>1.</b> откройте видео или вставьте ссылку &nbsp;→&nbsp; "
                        "<b>2.</b> нажмите «Найти моменты» (ИИ выберет лучшие моменты и напишет заголовки) "
                        "&nbsp;→&nbsp; <b>3.</b> выберите клип в списке и поправьте границы/тексты &nbsp;→&nbsp; "
-                       "<b>4.</b> «Сохранить ролик…»")
+                       "<b>4.</b> «Сохранить ролик…»<br>"
+                       "<b>Или:</b> «🎬 Создать ИИ-ролик 3D» — вставьте промт или напишите тему, "
+                       "ИИ придумает сценарий и соберёт 3D-мультфильм.")
         steps.setWordWrap(True)
         steps.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
                             "border-radius:6px; padding:6px;")
@@ -959,11 +1039,18 @@ class Main(QMainWindow):
         self.b_find.clicked.connect(self.find)
         self.b_stop = QPushButton("⏹ Остановить")
         self.b_stop.setToolTip("Прервать текущую длинную операцию: скачивание, распознавание речи,\n"
-                               "ИИ-подбор/чистку/улучшение/оценку/серию/обложку, озвучку,\n"
+                               "ИИ-подбор/чистку/улучшение/оценку/серию/обложку/ИИ-ролик, озвучку,\n"
                                "предпросмотр или сохранение (включая «Сохранить все…»).\n"
                                "Программа не закроется: частичные файлы уберутся, можно начать заново.")
         self.b_stop.clicked.connect(self.stop_work)
         self.b_stop.setVisible(False)              # показываем, только пока что-то идёт
+        self.b_movie = QPushButton("🎬 Создать ИИ-ролик 3D")
+        self.b_movie.setToolTip("3D-мультфильм по вашему промту или теме — без исходного видео.\n"
+                                "Вставьте готовый промт или напишите тему: ИИ придумает сценарий\n"
+                                "(речь, действия и эмоции героев, звуки, фон, музыка), озвучит реплики\n"
+                                "и соберёт ролик. Можно сохранить только сценарий.\n"
+                                "Для готового видео нужен Blender.")
+        self.b_movie.clicked.connect(self.ai_movie)
         self.stage = QLabel("")
         self.stage.setWordWrap(True)
         self.stage.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
@@ -1197,7 +1284,7 @@ class Main(QMainWindow):
         self.pbar.setRange(0, 100)
         self.pbar.setVisible(False)
         self.pbar.setToolTip("Прогресс текущей операции: скачивание или рендер")
-        self.btns = [self.b_find, b_improve, b_review, b_series, b_cover, b_clean, b_pv, b_save, b_all]
+        self.btns = [self.b_find, self.b_movie, b_improve, b_review, b_series, b_cover, b_clean, b_pv, b_save, b_all]
 
         for sig in (self.ttl.textChanged, self.caption.textChanged, self.tags.textChanged,
                     self.voice.textChanged, self.music.textChanged,
@@ -1224,6 +1311,7 @@ class Main(QMainWindow):
                    box(QHBoxLayout, QLabel("YouTube:"), self.yt_mode),
                    box(QHBoxLayout, QLabel("Скачать первые:"), self.yt_first),
                    box(QHBoxLayout, self.b_find, self.b_stop), self.stage,
+                   self.b_movie,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
                    box(QHBoxLayout, self.api_key), self.ai_state,
@@ -2300,6 +2388,74 @@ class Main(QMainWindow):
             self.status.setText(msg)
             self.add_log(msg)
         self._check_limit_warning()
+
+    # --- самостоятельный 3D-ролик по промту/теме ---
+    def ai_movie(self):
+        if self.busy:
+            return
+        dlg = AiMovieDialog(self, self.vname.currentText())
+        if dlg.exec() != QDialog.Accepted:
+            return
+        prompt, seconds, voice_label, do_render = dlg.values()
+        if not prompt:
+            return
+        pref = self.ai_prov.currentText()
+        model = self.model.text().strip()
+        if pref in core.API_PROVIDERS:
+            self._keys[pref] = self.api_key.text().strip()
+        chat = make3d.movie_chat(pref, model, self._keys.get(pref, ""),
+                                 log=self.bus.msg.emit, stop_event=self._stop)
+        voice = core.VOICES.get(voice_label, next(iter(core.VOICES.values())))
+        out_dir = os.path.join(core.DATA_DIR, "ai_movies")
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            self.status.setText(f"Не создать папку для роликов: {e}")
+            return
+        out_path = os.path.join(out_dir, "ai_movie_" + time.strftime("%Y%m%d_%H%M%S") + ".mp4")
+        self._begin_stoppable()
+        mode = "ролик" if do_render else "только сценарий"
+        self.status.setText(f"ИИ-ролик: придумываю сценарий по промту ({mode})…")
+        self.add_log(f"🎬 ИИ-ролик по промту/теме ({mode}): «{prompt[:160]}»")
+
+        def work():
+            return make3d.make_topic(prompt, seconds, voice, chat, out_path, render=do_render,
+                                     log=self.bus.msg.emit, progress=self.bus.prog.emit,
+                                     stop_event=self._stop)
+
+        self.bg(work, self.movie_done)
+
+    def movie_done(self, r, e):
+        self._finish_stoppable()
+        if self._report_if_stopped(e, "ИИ-ролик"):
+            return
+        if e:
+            msg = f"ИИ-ролик: ошибка: {str(e)[-700:]}"
+            self.status.setText(msg[-300:])
+            self.add_log(msg)
+            QMessageBox.warning(self, "ИИ-ролик не создан", str(e)[-1400:])
+            return
+        if not r:
+            self.status.setText("ИИ-ролик: пустой результат.")
+            return
+        out = r.get("output")
+        if out and os.path.isfile(out):
+            msg = f"🎬 Готов ИИ-ролик: {out}"
+            self.add_log(msg)
+            self.status.setText(f"Готово: {os.path.basename(out)}")
+            self.pv = Preview(out, self)
+            self.pv.show()
+            return
+        txt = r.get("txt") or ""
+        self.add_log(f"📝 Сценарий ИИ-ролика сохранён: {txt}")
+        self.status.setText(f"Сценарий сохранён: {txt}")
+        try:
+            body = open(txt, encoding="utf-8").read() if txt else ""
+        except OSError:
+            body = ""
+        title = (r.get("data") or {}).get("title") or "Сценарий"
+        self._script_dlg = TextDialog(f"Сценарий ИИ-ролика: {title}", body, self)
+        self._script_dlg.show()
 
     # --- ИИ улучшает конкретный клип ---
     def improve(self):
