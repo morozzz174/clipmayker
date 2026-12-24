@@ -451,6 +451,7 @@ setup.bat
 
 ## Проверка проекта и ИИ-агент (Aider)
 
+- Полная инструкция по развёртыванию на другом ПК: [DEPLOY_AIDER.md](DEPLOY_AIDER.md).
 - Быстрая проверка после правок:
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
