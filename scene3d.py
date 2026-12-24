@@ -155,8 +155,9 @@ def load(name, loc=(0, 0, 0), scale=1.0, turn=0.0):
     return root, new
 
 
-def plane(loc, size, rgb, upright=False):
-    bpy.ops.mesh.primitive_plane_add(size=1, location=loc, rotation=(math.pi / 2 if upright else 0, 0, 0))
+def plane(loc, size, rgb, upright=False, yaw=0.0):
+    bpy.ops.mesh.primitive_plane_add(size=1, location=loc,
+                                     rotation=(math.pi / 2 if upright else 0, 0, yaw))
     o = bpy.context.object
     o.scale = (size[0], size[1], 1)
     o.data.materials.append(mat(rgb, rough=.9))
@@ -166,8 +167,12 @@ def location(name):
     outside = name in ("park", "street")
     plane((0, 8, 0), (40, 40), {"park": (.16, .42, .08), "street": (.09, .09, .11)}.get(name, (.32, .17, .08)))
     if not outside:
+        # помещение: задняя + боковые стены и дверь, иначе фон читается как небо
         wall = {"room": (.62, .42, .26), "office": (.3, .45, .55)}.get(name, (.28, .3, .34))
         plane((0, 4.5, 5), (24, 10), wall, True)
+        plane((-7, 5, 5), (18, 10), wall, True, math.pi / 2)
+        plane((7, 5, 5), (18, 10), wall, True, math.pi / 2)
+        plane((2.6, 4.4, 1.6), (2.4, 3.2), (.09, .09, .11), True)   # дверь на задней стене
     if name == "street":
         for i, n in enumerate("ABCDE"):
             load("building_" + n, ((i - 2) * 3.6, 9, 0), 1.8)
@@ -348,9 +353,45 @@ def proc_play(rig, act, t, once=False):
 def sun(rot, power, rgb):
     light = bpy.data.lights.new("s", "SUN")
     light.energy, light.color = power, rgb
+    if hasattr(light, "shadow_cascade_count"):
+        light.shadow_cascade_count = 2        # 4→2: меньше памяти на тени (Intel UHD)
     o = bpy.data.objects.new("s", light)
     o.rotation_euler = rot
     bpy.context.collection.objects.link(o)
+
+
+def title3d(text):
+    """3D-заголовок из первой фразы: золотой объёмный текст над персонажами."""
+    if not text:
+        return None
+    curve = bpy.data.curves.new("title", type="FONT")
+    curve.body = text
+    curve.extrude = 0.06
+    curve.bevel_depth = 0.012
+    curve.align_x = "CENTER"
+    curve.align_y = "CENTER"
+    try:
+        curve.font = bpy.data.fonts.load(r"C:\Windows\Fonts\arialbd.ttf")
+    except Exception:
+        pass                                # нет Arial — останется шрифт Blender
+    obj = bpy.data.objects.new("title", curve)
+    bpy.context.collection.objects.link(obj)
+    obj.rotation_euler = (math.radians(78), 0, 0)   # чуть откинут назад, лицом к камере
+    obj.location = (0, 1.5, 4.4)
+    m = bpy.data.materials.new("t")
+    m.use_nodes = True
+    b = m.node_tree.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (1, .78, .12, 1)
+    b.inputs["Roughness"].default_value = .3
+    if "Emission Color" in b.inputs:
+        b.inputs["Emission Color"].default_value = (1, .7, .1, 1)
+        b.inputs["Emission Strength"].default_value = .5
+    obj.data.materials.append(m)
+    bpy.context.view_layer.update()
+    w = obj.dimensions.x                   # вписываем в кадр по ширине
+    if w > 3.6:
+        obj.scale = (3.6 / w,) * 3
+    return obj
 
 
 for n, sc in enumerate(data["scenes"]):
@@ -393,9 +434,21 @@ for n, sc in enumerate(data["scenes"]):
         legacy = s.render.engine == "BLENDER_EEVEE"
         default_h = 960 if legacy else 1280
         s.eevee.taa_render_samples = max(4, int(os.environ.get(
-            "CLIPMAKER_EEVEE_SAMPLES", "4" if legacy else "16") or 4))
+            "CLIPMAKER_EEVEE_SAMPLES", "8" if legacy else "8") or 8))
         if hasattr(s.eevee, "use_gtao"):
             s.eevee.use_gtao = True
+        # Intel UHD: ужимаем GPU-пулы, иначе «Could not allocate shadow atlas» и падение
+        if hasattr(s.eevee, "use_raytracing"):
+            s.eevee.use_raytracing = False
+        if hasattr(s.eevee, "shadow_pool_size"):
+            s.eevee.shadow_pool_size = "128"
+        if hasattr(s.eevee, "use_fast_gi"):
+            s.eevee.use_fast_gi = False       # world probe (fast GI) падал на драйвере Intel
+        if os.environ.get("CLIPMAKER_3D_SAFE") == "1":
+            if hasattr(s.eevee, "use_shadows"):
+                s.eevee.use_shadows = False
+            if hasattr(s.eevee, "shadow_pool_size"):
+                s.eevee.shadow_pool_size = "16"
     s.view_settings.view_transform = "Standard"
     try:
         h = int(os.environ.get("CLIPMAKER_RENDER_HEIGHT", "") or default_h)
@@ -406,12 +459,15 @@ for n, sc in enumerate(data["scenes"]):
     s.world = bpy.data.worlds.new("w")
     s.world.use_nodes = True
     bg = s.world.node_tree.nodes["Background"]
-    bg.inputs[0].default_value = (.32, .6, .9, 1)
-    bg.inputs[1].default_value = .8
-    location(sc["location"])
+    outside = location(sc["location"])
+    # на улице — голубое небо, в помещении — тёмный фон, чтобы стены читались как интерьер
+    bg.inputs[0].default_value = (.32, .6, .9, 1) if outside else (.1, .11, .13, 1)
+    bg.inputs[1].default_value = .8 if outside else .5
     sun((math.radians(50), 0, math.radians(30)), 2.6, (1, .93, .82))
     sun((math.radians(70), 0, math.radians(-60)), .8, (.7, .8, 1))
     chars = [(c,) + character(["Rogue", "Barbarian"][i]) for i, c in enumerate(sc["characters"][:2])]
+    title = title3d(data.get("title")) if n == 0 else None
+    t_scale = tuple(title.scale) if title else None   # масштаб после вписывания в кадр
     cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
     s.collection.objects.link(cam)
     s.camera, cam.data.lens = cam, 55
@@ -446,12 +502,18 @@ for n, sc in enumerate(data["scenes"]):
                     play(rig, actions, ANIM[act], t - delay, True)
             else:
                 play(rig, actions, ANIM["stand" if act in ("walk", "run") and not moving else act], t + i * .4)
-        if sc.get("shot") == "close" and k > .45:
-            target = Vector((chars[sp][1].location.x, 0, 1.7))
-            cam.location = (target.x * 1.5, -7 + k, 2.4)
+        # камера: wide едет с боку, close плавно наезжает на говорящего (без рывка)
+        wide = Vector((2.2 * (k - .5) * (-1) ** n, -13 + 2 * k, 3.2))
+        target = Vector((0, 0, 1.5))
+        if sc.get("shot") == "close" and chars:
+            b = 0.0 if k <= .45 else min((k - .45) / .12, 1)
+            b = b * b * (3 - 2 * b)           # сглаживание (smoothstep)
+            near = Vector((chars[sp][1].location.x * 1.3, -9.5 + 1.5 * k, 2.3))
+            aim = Vector((chars[sp][1].location.x, 0, 1.45))
+            cam.location = wide.lerp(near, b)
+            target = target.lerp(aim, b)
         else:
-            target = Vector((0, 0, 1.5))
-            cam.location = (2.2 * (k - .5) * (-1) ** n, -13 + 2 * k, 3.2)
+            cam.location = wide
         hero = chars[sp][0].get("action")
         since = t - sc["duration"] * .35
         if hero in ONCE and since > 0:  # резкий наезд на трюк
@@ -460,6 +522,11 @@ for n, sc in enumerate(data["scenes"]):
             target = target.lerp(goal, z)
             cam.location = cam.location.lerp(Vector((goal.x * 1.3, -6.5, 2.6)), z)
         cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
+        if title:                             # заголовок: выпрыгивает за 0.5 с и слегка покачивается
+            p = min(t / .5, 1)
+            e = p * p * (3 - 2 * p)           # smoothstep
+            title.scale = tuple(v * e for v in t_scale)
+            title.location.z = 4.4 + .08 * math.sin(t * 2.2)
         s.render.filepath = os.path.join(out, "s%03d" % n, "%05d.png" % f)
         bpy.ops.render.render(write_still=True)
     print("SCENE_DONE", n + 1, len(data["scenes"]), flush=True)

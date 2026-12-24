@@ -237,3 +237,19 @@ mp4, voice.mp3 и cap.srt; offscreen `Main`: `_begin_stoppable()`/`stop_work()`/
 `speed base`) создал 4 сцены с речью/действиями/звуками; при 403 у OpenRouter,
 Cohere, Groq и выключенной Ollama сработал fallback правил; normalize сохраняет
 `sfx`, `ambient`, `music` и подставляет звук по локации/действию.
+- [x] Объединение версии 1.5.1 с доработками по стабильности и картинке
+  (прогон `make3d.py video --ai groq --watch groq` → `cartoon_v3.mp4`,
+  5 сцен, обычный EEVEE без откатов, ~0.77 с/кадр):
+  * `scene3d.py` — Intel UHD: `shadow_pool_size=128`, `use_fast_gi=False`,
+    `use_raytracing=False`, каскады теней 2, 8 сэмплов вместо 16;
+    `CLIPMAKER_3D_SAFE=1` — режим без теней (пул 16);
+  * `make3d.py` — единая лестница откатов `blender_with_fallback` для обоих
+    режимов CLI: eevee → без теней → Cycles CPU → Workbench (принудительный
+    движок `CLIPMAKER_BLENDER_ENGINE` сохраняется);
+  * помещения: боковые стены + дверь на задней стене, тёмный фон интерьера
+    (раньше верх кадра уходил в «небо»);
+  * `title3d` — золотой 3D-заголовок в первой сцене (make_title обрезает
+    до 32 символов ЗАГЛАВНЫМИ: ИИ → имя файла → первая фраза), выпрыгивает
+    за 0.5 с и покачивается;
+  * close-план: плавный наезд камеры через smoothstep вместо скачка на 45%
+    длительности; убраны `files23.12.2026/` и `.zip` (содержимое слито).

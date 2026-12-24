@@ -200,6 +200,19 @@ def save_script(base, data):
     return base + ".json", txt
 
 
+def make_title(*candidates):
+    """Короткий ЗАГЛАВНЫМИ заголовок для 3D-текста: ИИ → имя файла → первая фраза."""
+    for c in candidates:
+        t = " ".join(str(c or "").split()).strip(" .,!?:;—-")
+        words = t.split()
+        while words and len(" ".join(words)) > 32:
+            words.pop()
+        t = " ".join(words).upper()
+        if len(t) >= 4:
+            return t
+    return ""
+
+
 TOPIC_FALLBACK = [
     "Герой отправляется в путь навстречу приключению.",
     "На пути возникает неожиданное препятствие.",
@@ -610,34 +623,50 @@ def _run_tool(cmd, cwd=None, label="", stop_event=None, env=None):
             raise RuntimeError(f"{label}: код {p.returncode}\n{tail}")
 
 
+def blender_with_fallback(cmd, cwd, log=None, stop_event=None):
+    """Запуск Blender со ступенчатым откатом для слабой видеокарты:
+    eevee → без теней → Cycles (CPU) → Workbench."""
+    log = log or (lambda m: None)
+    forced = os.environ.get("CLIPMAKER_BLENDER_ENGINE", "").strip().lower()
+    steps = [(forced, "")] if forced else [
+        ("eevee", ""), ("eevee", "safe"), ("cycles", "safe"), ("workbench", "safe")]
+
+    def name_of(eng, mode):
+        return {"": eng, "safe": "без теней" if eng == "eevee" else eng}.get(mode, eng)
+
+    for idx, (eng, mode) in enumerate(steps):
+        tag = name_of(eng, mode)
+        env = os.environ.copy()
+        env["CLIPMAKER_BLENDER_ENGINE"] = eng
+        if mode:
+            env["CLIPMAKER_3D_SAFE"] = "1"
+        try:
+            _run_tool(cmd, cwd=cwd, label="Blender", stop_event=stop_event, env=env)
+            if idx:
+                log(f"Blender отрендерил сцены в режиме «{tag}» (аварийный движок).")
+            break
+        except core.StopRequested:
+            raise
+        except RuntimeError as e:
+            if idx == len(steps) - 1:
+                raise RuntimeError(f"{e}\nРежим «{tag}» не смог выполнить рендер на этом ПК.") from None
+            nxt = name_of(*steps[idx + 1])
+            log(f"Blender: режим «{tag}» не подошёл "
+                f"({str(e).splitlines()[0][:150]}) — пробую «{nxt}»…")
+
+
 def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
-                 log=None, progress=None, stop_event=None):
+                 log=None, progress=None, stop_event=None, title=""):
     log = log or (lambda m: None)
     progress = progress or (lambda p: None)
     os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
     job = os.path.join(wd, "scenario.json")
     with open(job, "w", encoding="utf-8") as f:
-        json.dump({"fps": fps, "scenes": scenes}, f, ensure_ascii=False)
+        json.dump({"fps": fps, "title": title, "scenes": scenes}, f, ensure_ascii=False)
     here = os.path.dirname(os.path.abspath(__file__))
     cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1",
            "-P", os.path.join(here, "scene3d.py"), "--", job, wd]
-    forced = os.environ.get("CLIPMAKER_BLENDER_ENGINE", "").strip().lower()
-    engines = [forced] if forced else ["eevee", "cycles"]
-    for idx, eng in enumerate(engines):
-        env = os.environ.copy()
-        env["CLIPMAKER_BLENDER_ENGINE"] = eng
-        try:
-            _run_tool(cmd, cwd=here, label="Blender", stop_event=stop_event, env=env)
-            if idx:
-                log(f"Blender отрендерил сцены через {eng} (адаптивный движок).")
-            break
-        except core.StopRequested:
-            raise
-        except RuntimeError as e:
-            if idx == len(engines) - 1:
-                raise RuntimeError(f"{e}\nДвижок {eng} не смог выполнить рендер на этом ПК.") from None
-            nxt = engines[idx + 1]
-            log(f"Blender: движок {eng} не подошёл ({str(e).splitlines()[0][:150]}) — пробую {nxt}…")
+    blender_with_fallback(cmd, here, log=log, stop_event=stop_event)
     n = len(scenes)
     parts = []
     for i, sc in enumerate(scenes):
@@ -702,7 +731,8 @@ def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=
         log("Рендер 3D-сцен в Blender…")
         render_topic(data["scenes"], int(data.get("fps", 15)), wd, audio, cap,
                      os.path.abspath(out_base), blender, ffmpeg,
-                     log=log, progress=progress, stop_event=stop_event)
+                     log=log, progress=progress, stop_event=stop_event,
+                     title=make_title(data.get("title")))
     log(f"Готово: {os.path.abspath(out_base)}")
     res["output"] = os.path.abspath(out_base)
     progress(100)
@@ -1066,9 +1096,11 @@ def main():
     with tempfile.TemporaryDirectory() as wd:
         job = os.path.join(wd, "scenario.json")
         with open(job, "w", encoding="utf-8") as f:
-            json.dump({"fps": 15, "scenes": scenes}, f, ensure_ascii=False)
-        subprocess.run([find_blender(), "-b", "--factory-startup", "--python-exit-code", "1",
-                        "-P", os.path.join(here, "scene3d.py"), "--", job, wd], check=True)
+            json.dump({"fps": 15, "title": make_title(data.get("title"), data.get("source")),
+                       "scenes": scenes}, f, ensure_ascii=False)
+        cmd = [find_blender(), "-b", "--factory-startup", "--python-exit-code", "1",
+               "-P", os.path.join(here, "scene3d.py"), "--", job, wd]
+        blender_with_fallback(cmd, here, log=print)
         parts = []
         for i, sc in enumerate(scenes):
             d = sc["duration"]

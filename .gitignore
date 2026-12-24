@@ -26,9 +26,16 @@ voice.mp3
 files.zip
 /*.mp4
 /*.mp3
+/*_script.json
+/*_script.txt
 
 # личные видео пользователя
 /Video/
 
 # файлы с ключами и паролями — никогда не коммитить
 *ключ*
+
+# Models KayKit and batch processing (assets and duplicates)
+/assets/
+/sources/
+/cartoons/
