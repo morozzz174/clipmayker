@@ -1,5 +1,5 @@
 """3D-ролик по речи из видео/аудио. Положить рядом с app.py и scene3d.py.
-python make3d.py ролик.mp4 [--ai groq|openrouter|cohere|ollama|auto] [--start 0 --end 60]
+python make3d.py ролик.mp4 [--ai groq|openrouter|cohere|sambanova|cloudflare|pollinations|zai|hf|oxion|ollama|auto] [--start 0 --end 60]
 python make3d.py ролик.mp4 --script-only   # только ИИ-сценарий (.json + .txt), без Blender"""
 import argparse, glob, hashlib, json, math, os, re, shutil, subprocess, tempfile, threading, time, urllib.request, wave, zipfile
 from array import array
@@ -920,10 +920,9 @@ def movie_chat(preferred=None, model="", key="", log=None, stop_event=None, per_
     log = log or (lambda m: None)
     cfg = core.load_cfg()
     preferred = preferred or cfg.get("provider") or core.PROV_API
-    if preferred not in (core.PROV_API, core.PROV_GROQ, core.PROV_COHERE, core.PROV_OLLAMA):
+    if preferred not in (core.PROV_OLLAMA,) + core.API_PROVIDERS:
         preferred = core.PROV_OLLAMA
-    order = [preferred] + [p for p in (core.PROV_GROQ, core.PROV_API, core.PROV_COHERE,
-                                       core.PROV_OLLAMA) if p != preferred]
+    order = [preferred] + [p for p in (*core.AI_ORDER, core.PROV_OLLAMA) if p != preferred]
     chain = []
     for p in order:
         if p == core.PROV_OLLAMA:
@@ -940,11 +939,7 @@ def movie_chat(preferred=None, model="", key="", log=None, stop_event=None, per_
     def call_one(p, m, k, system, user, ev):
         if p == core.PROV_OLLAMA:
             return core.ollama_chat(url, m, system, user, timeout=per_try, stop_event=ev)
-        if p == core.PROV_API:
-            return core.openrouter_chat(m, system, user, k, timeout=per_try, stop_event=ev)
-        if p == core.PROV_GROQ:
-            return core.groq_chat(m, system, user, k, timeout=per_try, stop_event=ev)
-        return core.cohere_chat(m, system, user, k, timeout=per_try, stop_event=ev)
+        return core.provider_chat(p, m, system, user, k, timeout=per_try, stop_event=ev)
 
     def chat(system, user):
         errs = []
@@ -997,10 +992,11 @@ def open_chat(choice):
     cfg = core.load_cfg()
     if choice == "auto":
         choice = cfg.get("provider") or core.PROV_OLLAMA
-        if choice not in (core.PROV_GROQ, core.PROV_API, core.PROV_COHERE, core.PROV_OLLAMA):
+        if choice not in (core.PROV_OLLAMA,) + core.API_PROVIDERS:
             choice = core.PROV_OLLAMA
-    prov = {"groq": core.PROV_GROQ, "openrouter": core.PROV_API,
-            "cohere": core.PROV_COHERE, "ollama": core.PROV_OLLAMA}.get(choice, choice)
+    prov = core.CLI_PROVIDERS.get(choice, choice)
+    if prov not in (core.PROV_OLLAMA,) + core.API_PROVIDERS:
+        prov = core.PROV_OLLAMA
     if prov == core.PROV_OLLAMA:
         model, key = cfg.get("ollama_model") or core.default_ollama_model(), ""
     else:
@@ -1012,7 +1008,9 @@ def open_chat(choice):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("source", nargs="?", help="видео/аудио для 3D-ролика по речи")
-    p.add_argument("--ai", choices=["groq", "openrouter", "cohere", "ollama", "auto"], default="auto")
+    p.add_argument("--ai", choices=["groq", "openrouter", "cohere", "sambanova", "cloudflare",
+                                    "pollinations", "zai", "hf", "oxion", "ollama", "auto"],
+                   default="auto")
     p.add_argument("--speech", default="base")
     p.add_argument("--watch", choices=["groq", "openrouter", "cohere"])
     p.add_argument("--vision-model")
@@ -1028,10 +1026,11 @@ def main():
     if a.topic:
         base = os.path.splitext(os.path.abspath(a.out))[0]
         voice = core.VOICES.get(a.voice, a.voice)
-        prov = {"groq": core.PROV_GROQ, "openrouter": core.PROV_API,
-                "cohere": core.PROV_COHERE, "ollama": core.PROV_OLLAMA}.get(a.ai)
+        prov = core.CLI_PROVIDERS.get(a.ai)
         if not prov:
             prov = core.load_cfg().get("provider") or core.PROV_API
+        if prov not in (core.PROV_OLLAMA,) + core.API_PROVIDERS:
+            prov = core.PROV_OLLAMA
         res = make_topic(a.topic, a.seconds, voice,
                          movie_chat(prov, log=print), os.path.abspath(a.out),
                          script_base=a.script_out or (base + "_script"),

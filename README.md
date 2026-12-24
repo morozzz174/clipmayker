@@ -246,13 +246,32 @@ CPU для распознавания и ffmpeg подбирается авто�
 - **API (Cohere)** — бесплатные модели с лимитами: `command-a-03-2025` (лучшая,
   по умолчанию), `command-r7b-12-2024` (быстрая), `command-r-08-2024`.
   Ключ берётся на https://dashboard.cohere.com/api-keys.
+- **API (SambaNova)** — бесплатный API: `gpt-oss-120b` (по умолчанию), `GLM-5.3`,
+  `MiniMax-M3.1-Flash`, `gemma-4-31B-it`. Ключ берётся на https://cloud.sambanova.ai/apis.
+- **API (Cloudflare)** — Workers AI с бесплатным дневным лимитом: `@cf/qwen/qwen3.8-27b`
+  (по умолчанию), `@cf/openai/gpt-oss-120b`, `@cf/qwen/qwen2.5-coder-32b-instruct`,
+  `@cf/zai-org/glm-4.7-flash`. Ключ вводится в формате `account_id|API token`
+  (Account ID и API token из https://dash.cloudflare.com/profile/api-tokens).
+- **API (Pollinations)** — `openai/gpt-5.4-nano` (по умолчанию), `openai/gpt-5.3-codex`,
+  `deepseek/deepseek-v4.1-flash-1017`, `z-ai/glm-5.3-flash` и другие. Ключ берётся на
+  https://enter.pollinations.ai (или из кабинета Pollinations).
+- **API (Z.AI)** — `glm-4.7` (по умолчанию), `glm-5.3-flash`, `glm-5.3` и другие модели.
+  Ключ берётся на https://z.ai/manage-apikey/apikey-list.
+- **API (Hugging Face)** — `deepseek-ai/DeepSeek-V4.1-Flash-1214` (по умолчанию),
+  `Qwen/Qwen3-Coder-Next` и другие модели через Inference Providers. Ключ (токен) берётся
+  на https://huggingface.co/settings/tokens; у токена должно быть право
+  «Make calls to Inference Providers».
+- **API (OxionAI)** — `gpt-5.6-luna` (по умолчанию), `claude-fable-5`,
+  `deepseek-v4-pro-0813` и другие модели. Ключ берётся на
+  https://oxionai.com/dashboard/api-keys.
 
 У всех API-провайдеров ключи хранятся отдельно: при смене провайдера поле «Ключ API»
 подставляет нужный ключ, модель тоже своя у каждого.
 
 **Автопереключение при отказе модели.** Если выбранная модель недоступна (дневной лимит,
 неверный ключ, нет связи, Ollama выключена), программа **предупреждает в статусе и сама
-переключается по цепочке**: выбранная → Cohere → OpenRouter → Groq → **Ollama последней**
+переключается по цепочке**: выбранная → Groq → Cloudflare → Pollinations → OpenRouter →
+Cohere → SambaNova → Z.AI → Hugging Face → OxionAI → **Ollama последней**
 (работает без интернета и без лимитов). Если ответ получен на запасной модели — в статусе
 пишется, на какой именно она продолжила работу. Когда отказывают все — выводится список
 причин по каждой модели.
@@ -293,8 +312,9 @@ CPU для распознавания и ffmpeg подбирается авто�
 срок в днях и лимит в ГБ, `0` — без ограничения). Исходник текущего проекта и файлы
 моложе часа не удаляются; в журнале пишется, сколько файлов и места освобождено.
 Кнопка «Удалить старые исходники…» в окне кэша запускает очистку сразу после подтверждения.
-Ключи API (OpenRouter, Groq, Cohere) хранятся в **Windows Credential
-Manager** (диспетчере учётных данных), в `config.json` они не записываются;
+Ключи API (OpenRouter, Groq, Cohere, SambaNova, Cloudflare, Pollinations, Z.AI,
+Hugging Face, OxionAI) хранятся в **Windows Credential Manager** (диспетчере учётных
+данных), в `config.json` они не записываются;
 старые открытые ключи из `config.json` переносятся туда автоматически при первом запуске.
 
 ---

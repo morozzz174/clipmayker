@@ -1077,13 +1077,12 @@ class Main(QMainWindow):
         self.ai_prov = QComboBox()
         self.ai_prov.addItems([core.PROV_OLLAMA] + list(core.API_PROVIDERS))
         rec_ollama = core.default_ollama_model()
+        cloud_names = ", ".join(core.API_MODELS[p][3] for p in core.API_PROVIDERS)
         self.ai_prov.setToolTip("Где считать:\n"
                                 "· Ollama — локально и бесплатно (нужна установленная Ollama + модель);\n"
-                                "· OpenRouter — бесплатные модели с дневным лимитом;\n"
-                                "· Groq — быстрый бесплатный API (gpt-oss и другие);\n"
-                                "· Cohere — бесплатные модели command-a/command-r с лимитами.\n"
+                                f"· облачные API — {cloud_names} (ключ вводится ниже).\n"
                                 "Если модель недоступна (лимит, ключ, Ollama выключена) — программа\n"
-                                "сама переключится: выбранная → Cohere → OpenRouter → Groq → Ollama.\n"
+                                f"сама переключится: выбранная → {core.fallback_order_text()} → Ollama.\n"
                                 f"На этом ПК рекомендуется: облачный API или лёгкая модель Ollama «{rec_ollama}».")
         self._shown_prov = cfg.get("provider", core.PROV_OLLAMA)
         if self._shown_prov not in (core.PROV_OLLAMA,) + core.API_PROVIDERS:
@@ -2331,7 +2330,7 @@ class Main(QMainWindow):
     def ai_chat(self, cfg=None):
         """Чат-функция выбранного провайдера с автопереключением при отказе модели.
 
-        Цепочка: выбранная → Cohere → OpenRouter → Groq → Ollama последней;
+        Цепочка: выбранная → остальные API-провайдеры по порядку → Ollama последней;
         о переключении сообщаем в статус и пересчитываем индикатор готовности.
         """
         prov = self.ai_prov.currentText()

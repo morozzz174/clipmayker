@@ -1010,16 +1010,36 @@ def ollama_chat(url, model, system, user, timeout=900, stop_event=None):
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 PROV_OLLAMA, PROV_API, PROV_GROQ, PROV_COHERE = (
     "Ollama (локально)", "API (OpenRouter)", "API (Groq)", "API (Cohere)")
-API_PROVIDERS = (PROV_API, PROV_GROQ, PROV_COHERE)
-# порядок автопереключения при отказе модели: выбранная, затем по убыванию
-# качества, последней — локальная Ollama (работает без интернета и лимитов)
-AI_ORDER = (PROV_COHERE, PROV_API, PROV_GROQ)
+PROV_SAMBANOVA = "API (SambaNova)"
+PROV_CLOUDFLARE = "API (Cloudflare)"
+PROV_POLLINATIONS = "API (Pollinations)"
+PROV_ZAI = "API (Z.AI)"
+PROV_HF = "API (Hugging Face)"
+PROV_OXION = "API (OxionAI)"
+API_PROVIDERS = (PROV_API, PROV_GROQ, PROV_COHERE, PROV_SAMBANOVA, PROV_CLOUDFLARE,
+                 PROV_POLLINATIONS, PROV_ZAI, PROV_HF, PROV_OXION)
+# порядок автопереключения при отказе модели: выбранная, затем по надёжности,
+# последней — локальная Ollama (работает без интернета и лимитов)
+AI_ORDER = (PROV_GROQ, PROV_CLOUDFLARE, PROV_POLLINATIONS, PROV_API, PROV_COHERE,
+            PROV_SAMBANOVA, PROV_ZAI, PROV_HF, PROV_OXION)
 API_DEFAULT_MODEL = "openrouter/free"     # маршрутизатор: сам выбирает бесплатную модель
 GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
 COHERE_DEFAULT_MODEL = "command-a-03-2025"
+SAMBANOVA_DEFAULT_MODEL = "gpt-oss-120b"
+CLOUDFLARE_DEFAULT_MODEL = "@cf/qwen/qwen3.8-27b"
+POLLINATIONS_DEFAULT_MODEL = "openai/gpt-5.4-nano"
+ZAI_DEFAULT_MODEL = "glm-4.7"
+HF_DEFAULT_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+OXION_DEFAULT_MODEL = "gpt-5.6-luna"
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 COHERE_URL = "https://api.cohere.com/v2/chat"
+SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
+CLOUDFLARE_URL = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
+POLLINATIONS_URL = "https://gen.pollinations.ai/v1/chat/completions"
+ZAI_URL = "https://api.z.ai/api/paas/v4/chat/completions"
+HF_URL = "https://router.huggingface.co/v1/chat/completions"
+OXION_URL = "https://oxionai.com/v1/chat/completions"
 API_CRED_TARGET = "ClipMaker:OpenRouter"
 GROQ_CRED_TARGET = "ClipMaker:Groq"
 # провайдер: (поле модели, модель по умолчанию, поле ключа, подпись, где взять ключ)
@@ -1028,21 +1048,57 @@ API_MODELS = {
     PROV_GROQ: ("groq_model", GROQ_DEFAULT_MODEL, "groq_api_key", "Groq", "console.groq.com/keys"),
     PROV_COHERE: ("cohere_model", COHERE_DEFAULT_MODEL, "cohere_api_key",
                   "Cohere", "dashboard.cohere.com/api-keys"),
+    PROV_SAMBANOVA: ("sambanova_model", SAMBANOVA_DEFAULT_MODEL, "sambanova_api_key",
+                     "SambaNova", "cloud.sambanova.ai/apis"),
+    PROV_CLOUDFLARE: ("cloudflare_model", CLOUDFLARE_DEFAULT_MODEL, "cloudflare_api_key",
+                      "Cloudflare", "account_id|API token"),
+    PROV_POLLINATIONS: ("pollinations_model", POLLINATIONS_DEFAULT_MODEL, "pollinations_api_key",
+                        "Pollinations", "enter.pollinations.ai"),
+    PROV_ZAI: ("zai_model", ZAI_DEFAULT_MODEL, "zai_api_key", "Z.AI",
+               "z.ai/manage-apikey/apikey-list"),
+    PROV_HF: ("hf_model", HF_DEFAULT_MODEL, "hf_api_key", "Hugging Face",
+              "huggingface.co/settings/tokens"),
+    PROV_OXION: ("oxion_model", OXION_DEFAULT_MODEL, "oxion_api_key", "OxionAI",
+                 "oxionai.com/dashboard/api-keys"),
+}
+CLI_PROVIDERS = {
+    "ollama": PROV_OLLAMA, "openrouter": PROV_API, "groq": PROV_GROQ, "cohere": PROV_COHERE,
+    "sambanova": PROV_SAMBANOVA, "cloudflare": PROV_CLOUDFLARE,
+    "pollinations": PROV_POLLINATIONS, "zai": PROV_ZAI, "hf": PROV_HF, "oxion": PROV_OXION,
 }
 KEY_FIELDS = tuple((kf, prov, label) for prov, (_mf, _d, kf, label, _u) in API_MODELS.items())
 CRED_TARGETS = {PROV_API: API_CRED_TARGET, PROV_GROQ: GROQ_CRED_TARGET,
-                PROV_COHERE: "ClipMaker:Cohere"}
+                PROV_COHERE: "ClipMaker:Cohere", PROV_SAMBANOVA: "ClipMaker:SambaNova",
+                PROV_CLOUDFLARE: "ClipMaker:Cloudflare",
+                PROV_POLLINATIONS: "ClipMaker:Pollinations", PROV_ZAI: "ClipMaker:ZAI",
+                PROV_HF: "ClipMaker:HuggingFace", PROV_OXION: "ClipMaker:OxionAI"}
 KEY_HINTS = {
     PROV_API: "Бесплатные модели: openrouter/free, z-ai/glm-5.3:free, google/gemma-4-31b-it:free",
     PROV_GROQ: "Быстрый бесплатный API: openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.8-27b",
     PROV_COHERE: "Бесплатные модели: command-a-03-2025 (лучшая), command-r7b-12-2024 (быстрая), "
                  "command-r-08-2024",
+    PROV_SAMBANOVA: "Бесплатный API: gpt-oss-120b, GLM-5.3, MiniMax-M3.1-Flash, gemma-4-31B-it",
+    PROV_CLOUDFLARE: "Workers AI: @cf/qwen/qwen3.8-27b, @cf/openai/gpt-oss-120b, "
+                     "@cf/qwen/qwen2.5-coder-32b-instruct, @cf/zai-org/glm-4.7-flash. "
+                     "Ключ: account_id|API token (https://dash.cloudflare.com/profile/api-tokens)",
+    PROV_POLLINATIONS: "openai/gpt-5.4-nano, openai/gpt-5.3-codex, "
+                       "deepseek/deepseek-v4.1-flash-1017, z-ai/glm-5.3-flash",
+    PROV_ZAI: "glm-4.7, glm-5.3-flash, glm-5.3 и другие модели Z.AI",
+    PROV_HF: "deepseek-ai/DeepSeek-V4.1-Flash-1214, Qwen/Qwen3-Coder-Next и другие модели "
+             "Hugging Face Inference Providers",
+    PROV_OXION: "gpt-5.6-luna, claude-fable-5, deepseek-v4-pro-0813 и другие модели OxionAI",
 }
 # лёгкая проверка ключа (без траты лимита): GET по списку моделей/данных ключа
 PING_URL = {
     PROV_API: "https://openrouter.ai/api/v1/key",
     PROV_GROQ: "https://api.groq.com/openai/v1/models",
     PROV_COHERE: "https://api.cohere.com/v2/models",
+    PROV_SAMBANOVA: "https://api.sambanova.ai/v1/models",
+    PROV_CLOUDFLARE: "https://api.cloudflare.com/client/v4/user/tokens/verify",
+    PROV_POLLINATIONS: "https://gen.pollinations.ai/v1/models",
+    PROV_ZAI: "https://api.z.ai/api/paas/v4/models",
+    PROV_HF: "https://router.huggingface.co/v1/models",
+    PROV_OXION: "https://oxionai.com/v1/models",
 }
 # последняя ошибка по подписи провайдера — чтобы индикатор показал «лимит исчерпан»
 _AI_LAST = {}
@@ -1054,6 +1110,19 @@ def _label_to_provider(label):
         if lab == label:
             return p
     return None
+
+
+def fallback_order_text():
+    return " → ".join(API_MODELS[p][3] for p in AI_ORDER)
+
+
+def _cloudflare_cred(key):
+    raw = (key or "").strip()
+    for sep in ("|", "\n", ":"):
+        if sep in raw:
+            account_id, token = raw.split(sep, 1)
+            return account_id.strip(), token.strip()
+    return (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip(), raw
 
 
 def _load_cooldowns():
@@ -1153,6 +1222,12 @@ def _key_target(provider=PROV_API):
 
 def _key_label(provider=PROV_API):
     return API_MODELS.get(provider, (None, None, None, "OpenRouter", None))[3]
+
+
+def _provider_token(provider, key):
+    if provider == PROV_CLOUDFLARE:
+        return _cloudflare_cred(key)[1]
+    return key
 
 
 def save_api_key(key, provider=PROV_API):
@@ -1450,8 +1525,11 @@ def check_environment(provider="", ollama_model="", speech_model="", yt_mode="au
         elif prov == PROV_COHERE:
             note("Cohere: бесплатные модели с лимитами; command-a-03-2025 — лучшая, "
                  "command-r7b-12-2024 — быстрая.")
+        elif prov == PROV_CLOUDFLARE:
+            note("Cloudflare: ключ хранится в формате account_id|API token "
+                 "(оба значения из панели Cloudflare).")
         note("Если модель ответит ошибкой (лимит, ключ, нет связи), программа сама "
-             "переключится: выбранная → Cohere → OpenRouter → Groq → Ollama.")
+             f"переключится: выбранная → {fallback_order_text()} → Ollama.")
     else:
         ok(f"Провайдер ИИ: Ollama, модель «{ollama_model}»")
 
@@ -1575,12 +1653,75 @@ def cohere_chat(model, system, user, api_key, timeout=300, stop_event=None):
                        api_key, timeout, parse=_cohere_text, stop_event=stop_event)
 
 
+def sambanova_chat(model, system, user, api_key, timeout=300, stop_event=None):
+    """Запрос к API SambaNova Cloud (OpenAI-совместимый)."""
+    return openai_chat(SAMBANOVA_URL, "api.sambanova.ai", "SambaNova", model, system, user,
+                       api_key, timeout, stop_event=stop_event)
+
+
+def cloudflare_chat(model, system, user, api_key, timeout=300, stop_event=None):
+    """Запрос к Cloudflare Workers AI (OpenAI-совместимый endpoint)."""
+    account_id, token = _cloudflare_cred(api_key)
+    if not account_id or not token:
+        raise RuntimeError("ключ Cloudflare должен быть в формате account_id|API token")
+    url = CLOUDFLARE_URL.format(account_id=account_id)
+    return openai_chat(url, "api.cloudflare.com", "Cloudflare", model, system, user,
+                       token, timeout, stop_event=stop_event)
+
+
+def pollinations_chat(model, system, user, api_key, timeout=300, stop_event=None):
+    """Запрос к Pollinations API (OpenAI-совместимый)."""
+    return openai_chat(POLLINATIONS_URL, "gen.pollinations.ai", "Pollinations", model, system,
+                       user, api_key, timeout, stop_event=stop_event)
+
+
+def zai_chat(model, system, user, api_key, timeout=300, stop_event=None):
+    """Запрос к Z.AI API (OpenAI-совместимый)."""
+    return openai_chat(ZAI_URL, "api.z.ai", "Z.AI", model, system, user, api_key,
+                       timeout, stop_event=stop_event)
+
+
+def hf_chat(model, system, user, api_key, timeout=300, stop_event=None):
+    """Запрос к Hugging Face Inference Providers (OpenAI-совместимый router)."""
+    return openai_chat(HF_URL, "router.huggingface.co", "Hugging Face", model, system, user,
+                       api_key, timeout, stop_event=stop_event)
+
+
+def oxion_chat(model, system, user, api_key, timeout=300, stop_event=None):
+    """Запрос к OxionAI API (OpenAI-совместимый)."""
+    return openai_chat(OXION_URL, "oxionai.com", "OxionAI", model, system, user, api_key,
+                       timeout, stop_event=stop_event)
+
+
+def provider_chat(provider, model, system, user, api_key, timeout=300, stop_event=None):
+    """Единая точка входа для запроса к выбранному API-провайдеру."""
+    if provider == PROV_API:
+        return openrouter_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    if provider == PROV_GROQ:
+        return groq_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    if provider == PROV_COHERE:
+        return cohere_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    if provider == PROV_SAMBANOVA:
+        return sambanova_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    if provider == PROV_CLOUDFLARE:
+        return cloudflare_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    if provider == PROV_POLLINATIONS:
+        return pollinations_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    if provider == PROV_ZAI:
+        return zai_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    if provider == PROV_HF:
+        return hf_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    if provider == PROV_OXION:
+        return oxion_chat(model, system, user, api_key, timeout, stop_event=stop_event)
+    raise RuntimeError(f"неизвестный API-провайдер: {provider}")
+
+
 def make_chat(provider, model, url="", key="", on_switch=None, stop_event=None):
     """Функция (system, user) -> ответ модели с автопереключением.
 
     Если выбранная модель недоступна (лимит, ключ, нет связи, Ollama выключена),
-    пробует следующую по цепочке: выбранная → по убыванию качества (Cohere →
-    OpenRouter → Groq) → локальная Ollama последней. on_switch(текст) вызывается
+    пробует следующую по цепочке: выбранная → остальные API-провайдеры по порядку
+    AI_ORDER → локальная Ollama последней. on_switch(текст) вызывается
     при каждом переключении — для сообщения в статусе.
     """
     cfg = load_cfg()
@@ -1597,11 +1738,7 @@ def make_chat(provider, model, url="", key="", on_switch=None, stop_event=None):
     def _one(p, m, k, s, u):
         if p == PROV_OLLAMA:
             return ollama_chat(ollama_url, m, s, u, stop_event=stop_event)
-        if p == PROV_API:
-            return openrouter_chat(m, s, u, k, stop_event=stop_event)
-        if p == PROV_GROQ:
-            return groq_chat(m, s, u, k, stop_event=stop_event)
-        return cohere_chat(m, s, u, k, stop_event=stop_event)
+        return provider_chat(p, m, s, u, k, timeout=300, stop_event=stop_event)
 
     def chat(s, u):
         errs, tried = [], set()
@@ -1695,6 +1832,11 @@ def ai_status(provider, model="", url="", key=""):
     k = (key or "").strip() or load_api_key(provider)
     if not k:
         return ("err", f"Нет ключа {label} — вставьте его (получить: {kurl})")
+    if provider == PROV_CLOUDFLARE:
+        account_id, token = _cloudflare_cred(k)
+        if not account_id or not token:
+            return ("err", "Ключ Cloudflare должен быть в формате account_id|API token")
+    ping_token = _provider_token(provider, k)
     cd = provider_cooldown(provider)
     if cd:
         until = time.strftime("%H:%M:%S", time.localtime(cd["until"]))
@@ -1704,7 +1846,7 @@ def ai_status(provider, model="", url="", key=""):
         return ("warn", f"{label}: последняя ошибка — {last}")
     # лёгкая проверка ключа: GET списка моделей (лимит не тратит)
     req = urllib.request.Request(PING_URL[provider],
-                                 headers={"Authorization": f"Bearer {k}",
+                                 headers={"Authorization": f"Bearer {ping_token}",
                                           "User-Agent": "ClipMaker/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=6) as r:
