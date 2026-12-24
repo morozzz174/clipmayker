@@ -40,3 +40,5 @@ files.zip
 /sources/
 /cartoons/
 .aider*
+!.aider.conf.yml
+!.aiderignore

@@ -448,3 +448,19 @@ setup.bat
 - Перед пушем: `git pull --rebase origin main`, потом `git push`.
 - В коммиты не попадают: `venv/`, `dist/`, `build/`, `ffmpeg.exe`, `ffprobe.exe`,
   модели и кэш расшифровок (см. `.gitignore`).
+
+## Проверка проекта и ИИ-агент (Aider)
+
+- Быстрая проверка после правок:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
+  ```
+  Проверяет `py_compile`, импорт ядра, наличие всех API-провайдеров и fallback-функций.
+  С флагом `-WithUi` дополнительно поднимает PySide6-интерфейс в offscreen-режиме.
+- `AGENTS.md` — правила проекта для Aider/OpenCode: архитектура, команды, запреты,
+  критерий готовности.
+- `.aiderignore` — тяжёлые и локальные файлы, которые не нужно индексировать
+  (`files (1)/`, `venv/`, бинарники, видео, логи).
+- `.aider.conf.yml` — настройки Aider: `AGENTS.md` только для чтения, auto-lint,
+  auto-test через `scripts\check.ps1`, восстановление истории чата, repo map 2048 токенов,
+  ручные коммиты.

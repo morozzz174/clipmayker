@@ -1,0 +1,14 @@
+# Aider defaults for the ClipMaker project.
+read:
+  - AGENTS.md
+auto-lint: true
+lint-cmd:
+  - "python: python -m py_compile"
+auto-test: true
+test-cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1'
+restore-chat-history: true
+map-tokens: 2048
+auto-commits: false
+dirty-commits: false
+commit-language: ru
+detect-urls: true
