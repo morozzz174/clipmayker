@@ -253,3 +253,29 @@ Cohere, Groq и выключенной Ollama сработал fallback прав
     за 0.5 с и покачивается;
   * close-план: плавный наезд камеры через smoothstep вместо скачка на 45%
     длительности; убраны `files23.12.2026/` и `.zip` (содержимое слито).
+
+### 10. Голоса по полу, Cloudflare и живые персонажи — СДЕЛАНО
+- [x] **Озвучка по полу героя**: в схему `topic_direct` добавлено поле `gender`,
+  `normalize` его нормализует, `make3d.voice_for_gender(gender, base)` выбирает
+  голос из `core.VOICES` (муж. → Pavel/David, жен. → Irina/Zira); в логе пишется
+  «(мужской/женский голос)». Проверено тестом `cm_gender_test.mp4` — сцены 1/3
+  Павел, сцена 2 Ирина.
+- [x] **Провайдер Cloudflare Workers AI** (`app.py`): `PROV_CF`, модель
+  `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `cloudflare_chat` с парсером
+  `_cf_text` (content или `result.response`), PING через
+  `ai/models/search?per_page=1` (подстановка `{}` в URL аккаунта), ключ в
+  Credential Manager `ClipMaker:Cloudflare`, ветка в `make_chat._one` и
+  `movie_chat`/`call_one`, CLI `--ai cloudflare`; `max_tokens=4096` в
+  `openai_chat`/`cloudflare_chat` (обрезался JSON). Лимит ~10 000 neurons/день.
+  Повторы: `topic_plan` до 3 попыток `topic_direct` (ИИ ломает/обрывает JSON).
+- [x] **Персонажи 3D** (`scene3d.py`): `cast_models` — 5 моделей KayKit по полу
+  говорящего и номеру сцены; `anim_name` — вариативные анимации (ходьба/бег/
+  разговор/сидение); `character` прячет оружие, чередует плащ/шляпу; `make_brows`
+  — брови-кубы на кости `head` по эмоции сцены (`BROW_EMOTION`); `tint` —
+  перекраска одежды (multiply перед Base Color, `TINTS`).
+
+Критерий готовности: сцены озвучены голосом по полу, Cloudflare отвечает и
+выбирается из UI/CLI, в кадре меняются модели/анимации/одежда, брови передают
+эмоцию. Проверено: `py_compile app.py/make3d.py/scene3d.py`, боевой прогон
+`--topic --ai cloudflare` (сценарий от Cloudflare, повтор при сбое JSON),
+рендер `cm_chars_test.mp4` и просмотр кадров.

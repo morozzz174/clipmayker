@@ -1,6 +1,6 @@
 # Запуск только внутри Blender: blender -b --factory-startup -P scene3d.py -- scenario.json папка
 import bpy, glob, json, math, os, sys
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 job, out = sys.argv[sys.argv.index("--") + 1:][:2]
 data = json.load(open(job, encoding="utf-8"))
@@ -12,6 +12,55 @@ ANIM = {"walk": "Walking_A", "talk": "Interact", "wave": "Cheer", "stand": "Idle
         "run": "Running_A", "jump": "Jump_Full_Short", "fall": "Death_A", "punch": "Unarmed_Melee_Attack_Punch_A",
         "pickup": "PickUp", "throw": "Throw", "scared": "Dodge_Backward", "lie": "Lie_Idle"}
 ONCE = ("jump", "fall", "punch", "pickup", "throw", "scared")  # играются один раз в середине сцены
+# --- разнообразие персонажей: модели по полу говорящего + вариативность ---
+FEMALE_MODELS = ("Rogue", "Mage")
+MALE_MODELS = ("Barbarian", "Knight", "Rogue_Hooded")
+# talk/walk/run/sit: несколько анимаций, выбираются по номеру сцены и персонажа
+TALK_ANIMS = ("Interact", "Use_Item", "Spellcast_Raise")
+WALK_ANIMS = ("Walking_A", "Walking_B", "Walking_C")
+RUN_ANIMS = ("Running_A", "Running_B")
+SIT_ANIMS = ("Sit_Chair_Idle", "Sit_Floor_Idle")
+# перекраска одежды (multiply-тон) — свежий вид в каждой сцене
+TINTS = ((1.0, 1.0, 1.0), (1.0, .9, .82), (.82, .9, 1.0), (.95, .84, .95), (.86, 1.0, .88))
+# эмоция -> (сдвиг бровей по высоте *высота головы*, направление: 0 ровно,
+# +1 внутренние концы вверх (грусть/испуг), -1 вниз (злость/решимость))
+BROW_EMOTION = {
+    "neutral": (0.0, 0), "happy": (.035, 0), "sad": (.01, 1),
+    "surprised": (.06, 0), "angry": (-.005, -1), "scared": (.05, 1),
+    "determined": (-.01, -1),
+}
+
+
+def cast_models(sc, n):
+    """Модели героев сцены: говорящий — по gender, собеседник — другого пола.
+
+    Без известного пола — любая модель, но стабильная (по номеру сцены),
+    чтобы в кадре не повторяться от сцены к сцене.
+    """
+    g = str(sc.get("gender") or "").strip().lower()
+    focus = 1 if str(sc.get("focus") or "0") == "1" else 0
+    out = []
+    for i in range(min(2, len(sc.get("characters") or []) or 1)):
+        if g in ("male", "female"):
+            pool = (MALE_MODELS if g == "male" else FEMALE_MODELS) if i == focus else \
+                   (FEMALE_MODELS if g == "male" else MALE_MODELS)
+        else:
+            pool = FEMALE_MODELS + MALE_MODELS
+        out.append(pool[(n + i) % len(pool)])
+    return out
+
+
+def anim_name(act, n, i):
+    """Имя анимации для действия: по номеру сцены и персонажа (вариативность)."""
+    if act == "talk":
+        return TALK_ANIMS[(n + i) % len(TALK_ANIMS)]
+    if act == "walk":
+        return WALK_ANIMS[(n + i) % len(WALK_ANIMS)]
+    if act == "run":
+        return RUN_ANIMS[(n + i) % len(RUN_ANIMS)]
+    if act == "sit":
+        return SIT_ANIMS[(n + i) % len(SIT_ANIMS)]
+    return ANIM[act]
 
 
 def mat(rgb, rough=.82, metal=0.0):
@@ -225,22 +274,91 @@ def make_figure(name):
     return root, {"root": root, **parts}, None
 
 
-def character(name, scale=1.0):
+def character(name, scale=1.0, n=0, i=0):
+    """Герой сцены. n — номер сцены, i — номер персонажа: ими варьируются
+    аксессуары (плащ/шляпа), перекраска и выбор анимаций."""
     if name not in FILES:
-        return make_figure(name)
+        return make_figure(name) + (None,)
     before = set(bpy.data.actions)
     root, objs = load(name, scale=scale)
-    hide = ("Crossbow", "Knife", "Throwable", "Axe", "Shield", "Mug", "Wand", "Staff",
-            "Spellbook", "Cape", "Hat", "Icosphere")
+    weapons = ("Crossbow", "Knife", "Throwable", "Axe", "Shield", "Mug", "Wand",
+               "Staff", "Spellbook", "Icosphere")
     for o in objs:
-        if any(h in o.name for h in hide):
-            o.hide_render = True
+        if any(h in o.name for h in weapons):
+            o.hide_render = True                     # оружие не показываем никогда
+        elif "Cape" in o.name:
+            o.hide_render = (n + i) % 2 == 1         # плащ — через сцену
+        elif "Hat" in o.name:
+            o.hide_render = (n + i) % 3 != 0         # шляпа — реже плаща
     rig = next(o for o in objs if o.type == "ARMATURE")
     rig.animation_data_create()
     for tr in list(rig.animation_data.nla_tracks):
         rig.animation_data.nla_tracks.remove(tr)
     actions = [a for a in bpy.data.actions if a not in before]
-    return root, rig, actions
+    return root, rig, actions, objs
+
+
+def make_brows(rig, objs, emotion, s=1.0):
+    """Брови поверх лица (по эмоции сцены): привязываются к кости head.
+
+    Лица на KayKit нарисованы на текстуре и не анимируются — брови дают
+    живую мимику: приподняты (испуг/удивление), внутренние концы вверх
+    (грусть) или вниз (злость/решимость).
+    """
+    if isinstance(rig, dict) or not objs:
+        return
+    head = next((o for o in objs if o.type == "MESH" and "_Head" in o.name), None)
+    if head is None or "head" not in rig.pose.bones:
+        return
+    bb = [head.matrix_world @ Vector(c) for c in head.bound_box]
+    ys, zs = [v.y for v in bb], [v.z for v in bb]
+    y, z0, h = min(ys), min(zs), max(zs) - min(zs)
+    dz, mode = BROW_EMOTION.get(str(emotion or "").strip().lower(), (0.0, 0))
+    z = z0 + .55 * h + dz * h
+    tilt = .26 * mode
+    for sgn in (-1, 1):
+        b = cube((sgn * .14 * s, y + .01, z), (.22 * s, .06, .05 * s),
+                 (.07, .05, .035), name="brow")
+        b.parent = rig
+        b.parent_type, b.parent_bone = "BONE", "head"
+        # мировая матрица с наклоном внутреннего конца (по эмоции);
+        # масштаб обязателен — matrix_world затирает o.scale от cube()
+        ang = tilt * sgn
+        m = Matrix.Diagonal((.22 * s, .06, .05 * s, 1.0))
+        b.matrix_world = (Matrix.Translation((sgn * .14 * s, y + .01, z)) @
+                          Matrix.Rotation(ang, 4, "Y") @ m)
+
+
+def tint(objs, rgb):
+    """Тонировка одежды: multiply-смесь перед Base Color у текстурных материалов."""
+    if not objs or rgb == (1.0, 1.0, 1.0):
+        return
+    for o in objs:
+        if o.type != "MESH":
+            continue
+        for m in o.data.materials:
+            if m is None or not m.use_nodes or m.node_tree is None or m.get("cm_tint"):
+                continue
+            m["cm_tint"] = 1
+            nt = m.node_tree
+            bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bsdf is None:
+                continue
+            base = bsdf.inputs.get("Base Color")
+            link = next((l for l in nt.links if l.to_socket == base), None)
+            if link is None:                          # без текстуры — не трогаем
+                continue
+            src = link.from_socket
+            nt.links.remove(link)
+            mix = nt.nodes.new("ShaderNodeMix")
+            mix.data_type, mix.blend_type = "RGBA", "MULTIPLY"
+            fac = next(s for s in mix.inputs if s.name == "Factor" and s.type == "VALUE")
+            a = next(s for s in mix.inputs if s.name == "A" and s.type == "RGBA")
+            b = next(s for s in mix.inputs if s.name == "B" and s.type == "RGBA")
+            res = next(s for s in mix.outputs if s.name == "Result" and s.type == "RGBA")
+            fac.default_value, b.default_value = .45, (*rgb, 1)
+            nt.links.new(src, a)
+            nt.links.new(res, base)
 
 
 def play(rig, actions, name, t, once=False):
@@ -365,7 +483,7 @@ def title3d(text):
     if not text:
         return None
     curve = bpy.data.curves.new("title", type="FONT")
-    curve.body = text
+    curve.body = "".join(ch for ch in text if ord(ch) < 0x2190 or ch in "«»—…").strip()  # без эмодзи
     curve.extrude = 0.06
     curve.bevel_depth = 0.012
     curve.align_x = "CENTER"
@@ -392,6 +510,71 @@ def title3d(text):
     if w > 3.6:
         obj.scale = (3.6 / w,) * 3
     return obj
+
+
+# --- диалог за столом: постоянные герои, лицом друг к другу ---
+GENDERS = {}
+for _s in data["scenes"]:
+    if _s.get("gender"):
+        GENDERS.setdefault(1 if str(_s.get("focus")) == "1" else 0, _s["gender"])
+DIALOG = len(GENDERS) == 2
+ARMS = ("arm", "wrist", "hand", "head", "chest")
+
+
+def pose_of(rig, actions, name, t):
+    play(rig, actions, name, t)
+    return {b.name: b.matrix_basis.copy() for b in rig.pose.bones}
+
+
+def table_set():
+    wood, dark = (.3, .13, .04), (.05, .05, .06)
+    cube((0, 0, .92), (1.15, 1.0, .1), wood)
+    for x in (-.45, .45):
+        for y in (-.38, .38):
+            cube((x, y, .45), (.09, .09, .9), wood)
+    for side in (-1, 1):  # стулья
+        cube((side * 1.55, 0, .42), (.6, .6, .1), dark)
+        cube((side * 1.85, 0, .95), (.1, .6, 1.0), dark)
+    cyl((.3, -.15, 1.11), .11, .28, (.85, .85, .82))   # стакан кофе
+    cyl((.3, -.15, 1.26), .12, .04, dark)              # крышка
+    cube((-.28, -.1, .99), (.42, .55, .04), (.05, .15, .4))  # папка
+    return cyl((-.2, -.38, 1.0), .022, .34, (.9, .05, .03), rot=(0, math.pi / 2, 0))  # ручка
+
+
+def dialog_frame(sc, n, chars, cam, pen, t, k):
+    last = n == len(data["scenes"]) - 1
+    sp = 1 if str(sc.get("focus")) == "1" else 0
+    react = last and k > .65
+    poses = []
+    for i, (c, root, rig, actions, objs) in enumerate(chars):
+        pose = pose_of(rig, actions, "Sit_Chair_Idle", t + i * .7)
+        extra = None
+        if react and i != sp:
+            extra = pose_of(rig, actions, "Dodge_Backward", min((k - .65) * sc["duration"], .4))
+        elif i == sp and not react:
+            extra = pose_of(rig, actions, "Interact", t)
+        if extra:  # ноги сидят, руки и голова из другой анимации
+            pose.update({b: m for b, m in extra.items() if any(a in b.lower() for a in ARMS)})
+        poses.append(pose)
+        side = -1 if i == 0 else 1
+        root.location = (side * 1.15, 0, 0)
+        root.rotation_euler = (0, 0, -side * math.radians(70))
+    for (c, root, rig, actions, objs), pose in zip(chars, poses):
+        rig.animation_data.action = None
+        for bone in rig.pose.bones:
+            bone.matrix_basis = pose[bone.name]
+    fall = max(0.0, (k - .65) * sc["duration"]) if last else 0.0
+    pen.location = (-.2, -.38 - min(fall, .4) * .7, max(.03, 1.0 - 1.2 * fall * fall))
+    who = 1 - sp if react else sp
+    side = -1 if who == 0 else 1
+    if n == 0:  # общий план в начале
+        pos, aim = Vector((.6 * (k - .5), -13.5 + k, 3.2)), Vector((0, 0, 1.4))
+    else:
+        near = 1.6 * k if (last or sc.get("shot") == "close") else .4 * k
+        pos = Vector((-side * .15, -6.6 + near, 2.35))
+        aim = Vector((side * 1.15, 0, 1.55))
+    cam.location = pos
+    cam.rotation_euler = (aim - pos).to_track_quat("-Z", "Y").to_euler()
 
 
 for n, sc in enumerate(data["scenes"]):
@@ -465,7 +648,30 @@ for n, sc in enumerate(data["scenes"]):
     bg.inputs[1].default_value = .8 if outside else .5
     sun((math.radians(50), 0, math.radians(30)), 2.6, (1, .93, .82))
     sun((math.radians(70), 0, math.radians(-60)), .8, (.7, .8, 1))
-    chars = [(c,) + character(["Rogue", "Barbarian"][i]) for i, c in enumerate(sc["characters"][:2])]
+    seated = DIALOG and sc["location"] in ("office", "room") and len(sc["characters"]) > 1
+    models = cast_models(sc, n)
+    if DIALOG:  # одни и те же герои во всех сценах
+        models = ["Rogue" if GENDERS[i] == "female" else "Rogue_Hooded" for i in (0, 1)]
+        if models[0] == models[1]:
+            models[1] = "Barbarian"
+    chars = [(c,) + character(models[i], 1.0, n, i)
+             for i, c in enumerate(sc["characters"][:2])]
+    for i, (c, root, rig, actions, objs) in enumerate(chars):
+        make_brows(rig, objs, c.get("emotion"))       # мимика по эмоции сцены
+        if DIALOG:
+            for o in objs or []:
+                if "Cape" in o.name or "Hat" in o.name:
+                    o.hide_render = True
+            if GENDERS[i] == "male":  # другой цвет одежды
+                tint(objs, (.45, .5, 1.0))
+        else:
+            tint(objs, TINTS[(n + i) % len(TINTS)])   # перекраска одежды
+    pen = table_set() if seated else None
+    if seated:  # старый большой стол за спинами не нужен
+        for o in list(bpy.data.objects):
+            if o.name.startswith("table_medium_long"):
+                for child in o.children_recursive:
+                    child.hide_render = True
     title = title3d(data.get("title")) if n == 0 else None
     t_scale = tuple(title.scale) if title else None   # масштаб после вписывания в кадр
     cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
@@ -475,7 +681,16 @@ for n, sc in enumerate(data["scenes"]):
     sp = 1 if str(sc.get("focus")) == "1" and len(chars) > 1 else 0
     for f in range(frames):
         t, k = f / FPS, f / frames
-        for i, (c, root, rig, actions) in enumerate(chars):
+        if seated and all(c[2] is not None and not isinstance(c[2], dict) for c in chars):
+            dialog_frame(sc, n, chars, cam, pen, t, k)
+            if title:
+                e = min(t / .5, 1)
+                title.scale = tuple(v * e * .8 for v in t_scale)
+                title.location.z = 3.7
+            s.render.filepath = os.path.join(out, "s%03d" % n, "%05d.png" % f)
+            bpy.ops.render.render(write_still=True)
+            continue
+        for i, (c, root, rig, actions, objs) in enumerate(chars):
             act = c.get("action", "stand")
             side = (-1 if i == 0 else 1) if len(chars) > 1 else 0
             p = min(t / (sc["duration"] * .5), 1)
@@ -499,9 +714,11 @@ for n, sc in enumerate(data["scenes"]):
                 if t < delay:
                     play(rig, actions, ANIM["stand"], t)
                 else:
-                    play(rig, actions, ANIM[act], t - delay, True)
+                    play(rig, actions, anim_name(act, n, i), t - delay, True)
             else:
-                play(rig, actions, ANIM["stand" if act in ("walk", "run") and not moving else act], t + i * .4)
+                a = ANIM["stand"] if act in ("walk", "run") and not moving \
+                    else anim_name(act, n, i)
+                play(rig, actions, a, t + i * .4)
         # камера: wide едет с боку, close плавно наезжает на говорящего (без рывка)
         wide = Vector((2.2 * (k - .5) * (-1) ** n, -13 + 2 * k, 3.2))
         target = Vector((0, 0, 1.5))

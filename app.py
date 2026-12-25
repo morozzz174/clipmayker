@@ -2494,10 +2494,10 @@ def make_clip(src, group, out, wd, idx):
          "-c:a", "aac", "-b:a", "160k", out], cwd=wd)
 
 
-async def _tts_once(text, voice, mp3, srt_path, stop_event=None):
+async def _tts_once(text, voice, mp3, srt_path, stop_event=None, rate="+0%", pitch="+0Hz"):
     import edge_tts
     sub = edge_tts.SubMaker()
-    stream = edge_tts.Communicate(text, voice).stream()
+    stream = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream()
     it = stream.__aiter__()
     try:
         with open(mp3, "wb") as f:
@@ -2535,7 +2535,7 @@ async def _tts_once(text, voice, mp3, srt_path, stop_event=None):
         f.write(sub.get_srt())
 
 
-def tts(text, voice, mp3, srt_path, log=None, stop_event=None):
+def tts(text, voice, mp3, srt_path, log=None, stop_event=None, rate="+0%", pitch="+0Hz"):
     """Озвучка текста (edge-tts) с кэшем и повторами.
 
     Сервис Microsoft иногда рвёт соединение (close code 1006 / rate limit) —
@@ -2544,7 +2544,8 @@ def tts(text, voice, mp3, srt_path, log=None, stop_event=None):
     """
     log = log or (lambda m: None)
     check_stop_event(stop_event)
-    key = hashlib.sha1(f"{voice}|{text}".encode("utf-8")).hexdigest()[:24]
+    style = "" if (rate, pitch) == ("+0%", "+0Hz") else f"|{rate}|{pitch}"
+    key = hashlib.sha1(f"{voice}{style}|{text}".encode("utf-8")).hexdigest()[:24]
     c_mp3, c_srt = os.path.join(TTS_CACHE, key + ".mp3"), os.path.join(TTS_CACHE, key + ".srt")
     if os.path.exists(c_mp3) and os.path.exists(c_srt) and os.path.getsize(c_mp3) > 500:
         os.makedirs(os.path.dirname(os.path.abspath(mp3)) or ".", exist_ok=True)
@@ -2556,7 +2557,8 @@ def tts(text, voice, mp3, srt_path, log=None, stop_event=None):
     for attempt in range(1, 6):
         check_stop_event(stop_event)
         try:
-            asyncio.run(_tts_once(text, voice, mp3, srt_path, stop_event=stop_event))
+            asyncio.run(_tts_once(text, voice, mp3, srt_path, stop_event=stop_event,
+                                  rate=rate, pitch=pitch))
             check_stop_event(stop_event)
             if not os.path.exists(mp3) or os.path.getsize(mp3) < 500:
                 raise IOError("сервер вернул пустой файл озвучки")

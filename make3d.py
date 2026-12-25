@@ -236,6 +236,7 @@ def topic_direct(prompt, seconds, chat):
         '"scenes":[{"duration":5,"speech":"реплика или закадровый текст сцены, 1-2 коротких предложения по-русски",'
         '"location":"park|street|room|warehouse|workshop|office",'
         '"shot":"wide|close","focus":0,'
+        ' (focus — кто произносит реплику: 0 женщина, 1 мужчина; чередуй в диалоге) '
         '"characters":[{"action":"walk|talk|wave|stand|sit|run|jump|fall|punch|pickup|throw|scared|lie",'
         '"emotion":"neutral|happy|sad|surprised|angry|scared|determined"}],'
         '"sfx":["1-4 слышимых звука действия/предмета по-русски: шаги, скрип двери, звон стекла, удар"],'
@@ -285,6 +286,10 @@ def topic_plan(prompt, seconds, chat=None, log=None):
     prompt = " ".join(str(prompt or "").split())
     if not prompt:
         raise ValueError("Введите промт или тему ролика")
+    import screenplay
+    ready = screenplay.plan(prompt, normalize)
+    if ready:
+        return ready
     seconds = max(4.0, min(120.0, float(seconds or 20.0)))
     n = max(3, min(8, round(seconds / 4)))
     raw = {}
@@ -297,6 +302,11 @@ def topic_plan(prompt, seconds, chat=None, log=None):
     ai_scenes = raw.get("scenes") if isinstance(raw, dict) else []
     if not isinstance(ai_scenes, list):
         ai_scenes = []
+    # сколько сцен дал ИИ, столько и берём: куски промта в речь не добавляются
+    good = [r for r in ai_scenes if isinstance(r, dict) and any(
+        str(r.get(k) or "").strip() for k in ("speech", "text", "narration", "voiceover", "line"))]
+    if len(good) >= 2:
+        ai_scenes, n = good[:8], len(good[:8])
     fallback_speeches, topic = _topic_speeches(prompt, n)
     rows = []
     for i in range(n):
@@ -504,6 +514,17 @@ def _sapi_voice(voice):
 
 def _sapi_tts(text, voice, wav_path, wd, log=None, stop_event=None):
     """Офлайн-озвучка голосами Windows (System.Speech), если edge-tts недоступен."""
+    # сначала нейроголос, голос Windows только без интернета
+    try:
+        mp3 = wav_path + ".mp3"
+        core.tts(text, voice, mp3, wav_path + ".srt", log=log, stop_event=stop_event)
+        _run_tool([core.tool("ffmpeg"), "-y", "-i", mp3, wav_path], cwd=wd,
+                  label="ffmpeg", stop_event=stop_event)
+        return wav_path
+    except core.StopRequested:
+        raise
+    except Exception as e:
+        (log or print)(f"Нейроголос недоступен: {e}")
     log = log or (lambda m: None)
     tag = "sapi_" + str(abs(hash(text)) % 100000000)
     text_path = os.path.join(wd, tag + ".txt")
@@ -539,6 +560,12 @@ def _sapi_tts(text, voice, wav_path, wd, log=None, stop_event=None):
     return wav_path
 
 
+# эмоция -> (темп, высота) для нейроголоса
+STYLE = {"happy": ("+10%", "+15Hz"), "sad": ("-12%", "-10Hz"), "surprised": ("+8%", "+25Hz"),
+         "angry": ("+12%", "-5Hz"), "scared": ("+18%", "+20Hz"), "determined": ("+0%", "-8Hz")}
+HERO_VOICES = ("ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural")  # герой 0 и герой 1
+
+
 def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None):
     """Озвучка реплик + фоновые шумы/музыка/эффекты → WAV и общий SRT."""
     log = log or (lambda m: None)
@@ -546,24 +573,38 @@ def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None):
     if not scenes:
         raise RuntimeError("В сценарии нет сцен")
     speeches, tts_srts = [], []
+    dialog = any(len(sc.get("characters") or []) > 1 for sc in scenes)
     for i, sc in enumerate(scenes):
         core.check_stop_event(stop_event)
         speech = str(sc.get("speech") or "").strip()
+        # два голоса: по полу героя, если в ролике есть и мужские, и женские реплики
+        if {s.get("gender") for s in scenes} >= {"female", "male"} and sc.get("gender"):
+            voice = "ru-RU-SvetlanaNeural" if sc["gender"] == "female" else "ru-RU-DmitryNeural"
         if not speech:
             raise RuntimeError(f"В сцене {i + 1} нет текста для озвучки")
         log(f"Озвучка сцены {i + 1}/{len(scenes)}: {speech[:70]}")
+        # голос по говорящему герою, подача по его эмоции
+        hero = stunt_hero(sc)
+        chars = sc.get("characters") or [{}]
+        who = HERO_VOICES[hero] if dialog else voice
+        rate, pitch = STYLE.get(chars[min(hero, len(chars) - 1)].get("emotion"), ("+0%", "+0Hz"))
         srt = None
+        mp3, srt_path = os.path.join(wd, f"v{i}.mp3"), os.path.join(wd, f"v{i}.srt")
         try:
-            wav = _sapi_tts(speech, voice, os.path.join(wd, f"v{i}.wav"), wd,
-                            log=log, stop_event=stop_event)
-            raw = _decode_pcm(ffmpeg, wav, stop_event)
-        except Exception as offline_err:
-            log(f"Озвучка Windows не сработала ({offline_err}), пробую edge-tts…")
-            mp3, srt_path = os.path.join(wd, f"v{i}.mp3"), os.path.join(wd, f"v{i}.srt")
+            core.tts(speech, who, mp3, srt_path, log=log, stop_event=stop_event,
+                     rate=rate, pitch=pitch)
+            raw = _decode_pcm(ffmpeg, mp3, stop_event)
+            srt = srt_path
+        except core.StopRequested:
+            raise
+        except Exception as online_err:
+            log(f"Нейроголос недоступен ({online_err}), беру голос Windows…")
             try:
-                core.tts(speech, voice, mp3, srt_path, log=log, stop_event=stop_event)
-                raw = _decode_pcm(ffmpeg, mp3, stop_event)
-                srt = srt_path
+                wav = _sapi_tts(speech, who, os.path.join(wd, f"v{i}.wav"), wd,
+                                log=log, stop_event=stop_event)
+                raw = _decode_pcm(ffmpeg, wav, stop_event)
+            except core.StopRequested:
+                raise
             except Exception as e:
                 raise RuntimeError(f"Не удалось озвучить сцену {i + 1}: {e}") from e
         arr = array("h")
