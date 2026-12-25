@@ -62,7 +62,7 @@ MIN_FREE_DOWNLOAD_GB = 0.5     # минимум свободного места 
 MIN_FREE_RENDER_GB = 0.25      # минимум свободного места перед рендером
 DOWNLOADS_KEEP_DAYS = 7        # старше — автоудаление при следующем скачивании
 DOWNLOADS_MAX_GB = 3.0         # общий лимит папки загрузок
-APP_VERSION = "1.5.1"          # версия программы (держать в согласии с файлом VERSION)
+APP_VERSION = "1.5.2"          # версия программы (держать в согласии с файлом VERSION)
 VERSION_URL = "https://raw.githubusercontent.com/morozzz174/clipmayker/main/VERSION"
 
 
@@ -1575,7 +1575,7 @@ def openai_chat(url, host, label, model, system, user, api_key, timeout=300, par
         msg = (j.get("choices") or [{}])[0].get("message") or {}
         return (msg.get("content") or "").strip() or (msg.get("reasoning") or "").strip()
     parse = parse or _openai_text
-    body = json.dumps({"model": model, "temperature": 0.3,
+    body = json.dumps({"model": model, "temperature": 0.3, "max_tokens": 4096,
                        "messages": [{"role": "system", "content": system},
                                     {"role": "user", "content": user}]}).encode("utf-8")
     headers = {"Content-Type": "application/json",

@@ -978,9 +978,10 @@ def movie_chat(preferred=None, model="", key="", log=None, stop_event=None, per_
     url = cfg.get("ollama_url") or "http://localhost:11434"
 
     def call_one(p, m, k, system, user, ev):
+        pt = 60 if p == core.PROV_CLOUDFLARE else per_try   # CF генерирует длинный JSON дольше
         if p == core.PROV_OLLAMA:
-            return core.ollama_chat(url, m, system, user, timeout=per_try, stop_event=ev)
-        return core.provider_chat(p, m, system, user, k, timeout=per_try, stop_event=ev)
+            return core.ollama_chat(url, m, system, user, timeout=pt, stop_event=ev)
+        return core.provider_chat(p, m, system, user, k, timeout=pt, stop_event=ev)
 
     def chat(system, user):
         errs = []
@@ -993,9 +994,10 @@ def movie_chat(preferred=None, model="", key="", log=None, stop_event=None, per_
                     errs.append(f"{label}: временно исключён ({cd['reason']})")
                     continue
             ev = threading.Event()
+            pt = 60 if p == core.PROV_CLOUDFLARE else per_try
 
-            def watch(ev=ev):
-                end = time.monotonic() + per_try
+            def watch(ev=ev, pt=pt):
+                end = time.monotonic() + pt
                 while not ev.is_set():
                     if stop_event is not None and stop_event.is_set():
                         ev.set()
@@ -1016,8 +1018,8 @@ def movie_chat(preferred=None, model="", key="", log=None, stop_event=None, per_
                 errs.append(f"{label}: пустой ответ")
             except core.StopRequested:
                 core.check_stop_event(stop_event)
-                errs.append(f"{label}: не ответил за {per_try} с")
-                log(f"⚠ {label} не ответил за {per_try} с — пробую следующего…")
+                errs.append(f"{label}: не ответил за {pt} с")
+                log(f"⚠ {label} не ответил за {pt} с — пробую следующего…")
             except Exception as e:
                 core.check_stop_event(stop_event)
                 why = str(e).replace("\n", " ")[:160]
