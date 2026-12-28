@@ -13,13 +13,18 @@ ANIM = {"walk": "Walking_A", "talk": "Interact", "wave": "Cheer", "stand": "Idle
         "pickup": "PickUp", "throw": "Throw", "scared": "Dodge_Backward", "lie": "Lie_Idle"}
 ONCE = ("jump", "fall", "punch", "pickup", "throw", "scared")  # играются один раз в середине сцены
 # --- разнообразие персонажей: модели по полу говорящего + вариативность ---
-FEMALE_MODELS = ("Rogue", "Mage")
+# уникальная героиня hero (assets/hero.glb) — только если файл есть в assets
+FEMALE_MODELS = ("hero", "Rogue", "Mage") if "hero" in FILES else ("Rogue", "Mage")
 MALE_MODELS = ("Barbarian", "Knight", "Rogue_Hooded")
 # talk/walk/run/sit: несколько анимаций, выбираются по номеру сцены и персонажа
 TALK_ANIMS = ("Interact", "Use_Item", "Spellcast_Raise")
 WALK_ANIMS = ("Walking_A", "Walking_B", "Walking_C")
 RUN_ANIMS = ("Running_A", "Running_B")
 SIT_ANIMS = ("Sit_Chair_Idle", "Sit_Floor_Idle")
+# hero (VRoid + Mixamo): только базовые клипы ANIM, без вариантов KayKit
+BASE_ANIM_MODELS = ("hero",)
+# hero ~1.57 м — чуть укрупняем, чтобы не терялась рядом с крупными KayKit (~2.1 м)
+MODEL_SCALE = {"hero": 1.2}
 # перекраска одежды (multiply-тон) — свежий вид в каждой сцене
 TINTS = ((1.0, 1.0, 1.0), (1.0, .9, .82), (.82, .9, 1.0), (.95, .84, .95), (.86, 1.0, .88))
 # эмоция -> (сдвиг бровей по высоте *высота головы*, направление: 0 ровно,
@@ -50,8 +55,10 @@ def cast_models(sc, n):
     return out
 
 
-def anim_name(act, n, i):
+def anim_name(act, n, i, model=""):
     """Имя анимации для действия: по номеру сцены и персонажа (вариативность)."""
+    if model in BASE_ANIM_MODELS:
+        return ANIM[act]
     if act == "talk":
         return TALK_ANIMS[(n + i) % len(TALK_ANIMS)]
     if act == "walk":
@@ -329,6 +336,34 @@ def make_brows(rig, objs, emotion, s=1.0):
                           Matrix.Rotation(ang, 4, "Y") @ m)
 
 
+# эмоция -> shape keys лица VRoid (Fcl_ALL_*) для hero
+MOOD_KEYS = {
+    "happy": (("Fcl_ALL_Joy", 1.0),),
+    "sad": (("Fcl_ALL_Sorrow", 1.0),),
+    "surprised": (("Fcl_ALL_Surprised", 1.0),),
+    "angry": (("Fcl_ALL_Angry", 1.0),),
+    "scared": (("Fcl_ALL_Surprised", .9),),
+    "determined": (("Fcl_ALL_Angry", .7),),
+}
+
+
+def vroid_mood(objs, emotion):
+    """Мимика VRoid-героини через shape keys лица (аналог make_brows у KayKit)."""
+    preset = MOOD_KEYS.get(str(emotion or "").strip().lower(), ())
+    for o in objs or []:
+        if o.type != "MESH" or o.data.shape_keys is None:
+            continue
+        kb = o.data.shape_keys.key_blocks
+        if not any(k.name.startswith("Fcl_ALL_") for k in kb):
+            continue
+        for k in kb:
+            if k.name.startswith("Fcl_ALL_"):
+                k.value = 0.0
+        for name, val in preset:
+            if name in kb:
+                kb[name].value = val
+
+
 def tint(objs, rgb):
     """Тонировка одежды: multiply-смесь перед Base Color у текстурных материалов."""
     if not objs or rgb == (1.0, 1.0, 1.0):
@@ -361,7 +396,7 @@ def tint(objs, rgb):
             nt.links.new(res, base)
 
 
-def play(rig, actions, name, t, once=False):
+def play(rig, actions, name, t, once=False, speed=1.0):
     act = next(a for a in actions if a.name.startswith(name))
     ad = rig.animation_data
     if ad.action != act:
@@ -369,8 +404,24 @@ def play(rig, actions, name, t, once=False):
         if getattr(ad, "action_suitable_slots", None):
             ad.action_slot = ad.action_suitable_slots[0]
     a, b = act.frame_range
-    f = a + (min(t * 24, b - a) if once else (t * 24) % max(b - a, 1))
+    f = a + (min(t * 24 * speed, b - a) if once else (t * 24) % max(b - a, 1))
     bpy.context.scene.frame_set(int(f), subframe=f % 1)
+
+
+def snap_pose(rig):
+    """Снимок позы рига: кости + объектный transform (у hero он тоже анимирован)."""
+    return (rig.location.copy(), rig.rotation_euler.copy(), rig.rotation_quaternion.copy(),
+            rig.scale.copy(), {b.name: b.matrix_basis.copy() for b in rig.pose.bones})
+
+
+def freeze_pose(rig, snap):
+    """Статически применить снимок и снять action: иначе следующий scene.frame_set
+    (play другого персонажа) переоценит этот риг на чужом кадре."""
+    if rig.animation_data:
+        rig.animation_data.action = None
+    rig.location, rig.rotation_euler, rig.rotation_quaternion, rig.scale, pose = snap
+    for bone in rig.pose.bones:
+        bone.matrix_basis = pose[bone.name]
 
 
 def proc_play(rig, act, t, once=False):
@@ -526,49 +577,64 @@ def pose_of(rig, actions, name, t):
     return {b.name: b.matrix_basis.copy() for b in rig.pose.bones}
 
 
-def table_set():
+def table_set(seat_z=(.47, .47)):
     wood, dark = (.3, .13, .04), (.05, .05, .06)
     cube((0, 0, .92), (1.15, 1.0, .1), wood)
     for x in (-.45, .45):
         for y in (-.38, .38):
             cube((x, y, .45), (.09, .09, .9), wood)
-    for side in (-1, 1):  # стулья
-        cube((side * 1.55, 0, .42), (.6, .6, .1), dark)
-        cube((side * 1.85, 0, .95), (.1, .6, 1.0), dark)
+    for k, side in enumerate((-1, 1)):  # стулья (высота сиденья — под рост героя)
+        top = seat_z[k]
+        cube((side * 1.55, 0, top - .05), (.6, .6, .1), dark)
+        cube((side * 1.85, 0, top + .48), (.1, .6, 1.0), dark)
     cyl((.3, -.15, 1.11), .11, .28, (.85, .85, .82))   # стакан кофе
     cyl((.3, -.15, 1.26), .12, .04, dark)              # крышка
     cube((-.28, -.1, .99), (.42, .55, .04), (.05, .15, .4))  # папка
     return cyl((-.2, -.38, 1.0), .022, .34, (.9, .05, .03), rot=(0, math.pi / 2, 0))  # ручка
 
 
-def dialog_frame(sc, n, chars, cam, pen, t, k):
+def dialog_frame(sc, n, chars, cam, pen, t, k, models):
     last = n == len(data["scenes"]) - 1
     sp = 1 if str(sc.get("focus")) == "1" else 0
     react = last and k > .65
-    poses = []
+    snaps = []
     for i, (c, root, rig, actions, objs) in enumerate(chars):
-        pose = pose_of(rig, actions, "Sit_Chair_Idle", t + i * .7)
+        play(rig, actions, "Sit_Chair_Idle", t + i * .7)
+        sit = snap_pose(rig)                     # сидение целиком: кости + объектный transform
         extra = None
         if react and i != sp:
             extra = pose_of(rig, actions, "Dodge_Backward", min((k - .65) * sc["duration"], .4))
         elif i == sp and not react:
             extra = pose_of(rig, actions, "Interact", t)
-        if extra:  # ноги сидят, руки и голова из другой анимации
-            pose.update({b: m for b, m in extra.items() if any(a in b.lower() for a in ARMS)})
-        poses.append(pose)
+        # ноги сидят, руки и голова — из другой анимации
+        arms = {b: m for b, m in extra.items() if any(a in b.lower() for a in ARMS)} if extra else {}
+        snaps.append((sit, arms))
         side = -1 if i == 0 else 1
-        root.location = (side * 1.15, 0, 0)
+        if models[i] == "hero":
+            # посадка Mixamo (Sitting): бёдра точно над сиденьем стула (стул на ±1.55)
+            root.location = (side * 1.53, .07, 0)
+        else:
+            root.location = (side * 1.15, 0, 0)
         root.rotation_euler = (0, 0, -side * math.radians(70))
-    for (c, root, rig, actions, objs), pose in zip(chars, poses):
-        rig.animation_data.action = None
-        for bone in rig.pose.bones:
-            bone.matrix_basis = pose[bone.name]
+    for (c, root, rig, actions, objs), (sit, arms) in zip(chars, snaps):
+        freeze_pose(rig, sit)                    # статическая поза сидения
+        for name, m in arms.items():
+            if name in rig.pose.bones:
+                rig.pose.bones[name].matrix_basis = m
     fall = max(0.0, (k - .65) * sc["duration"]) if last else 0.0
     pen.location = (-.2, -.38 - min(fall, .4) * .7, max(.03, 1.0 - 1.2 * fall * fall))
     who = 1 - sp if react else sp
     side = -1 if who == 0 else 1
     if n == 0:  # общий план в начале
         pos, aim = Vector((.6 * (k - .5), -13.5 + k, 3.2)), Vector((0, 0, 1.4))
+    elif models[who] == "hero":
+        # hero ниже и сидит ниже кресел KayKit: наезжаем ближе и целимся в её лицо
+        bpy.context.view_layer.update()
+        hb = chars[who][2].pose.bones.get("J_Bip_C_Head")
+        aim = (chars[who][2].matrix_world @ hb.head + Vector((0, 0, .12))) if hb \
+            else Vector((side * 1.53, 0, 1.2))
+        near = 1.0 * k if (last or sc.get("shot") == "close") else .5 * k
+        pos = Vector((side * -.15, -3.7 + near, 1.55))
     else:
         near = 1.6 * k if (last or sc.get("shot") == "close") else .4 * k
         pos = Vector((-side * .15, -6.6 + near, 2.35))
@@ -651,22 +717,25 @@ for n, sc in enumerate(data["scenes"]):
     seated = DIALOG and sc["location"] in ("office", "room") and len(sc["characters"]) > 1
     models = cast_models(sc, n)
     if DIALOG:  # одни и те же герои во всех сценах
-        models = ["Rogue" if GENDERS[i] == "female" else "Rogue_Hooded" for i in (0, 1)]
+        fem = "hero" if "hero" in FILES else "Rogue"
+        models = [fem if GENDERS[i] == "female" else "Rogue_Hooded" for i in (0, 1)]
         if models[0] == models[1]:
             models[1] = "Barbarian"
-    chars = [(c,) + character(models[i], 1.0, n, i)
+    chars = [(c,) + character(models[i], MODEL_SCALE.get(models[i], 1.0), n, i)
              for i, c in enumerate(sc["characters"][:2])]
     for i, (c, root, rig, actions, objs) in enumerate(chars):
         make_brows(rig, objs, c.get("emotion"))       # мимика по эмоции сцены
+        vroid_mood(objs, c.get("emotion"))            # мимика hero (shape keys VRoid)
         if DIALOG:
             for o in objs or []:
                 if "Cape" in o.name or "Hat" in o.name:
                     o.hide_render = True
             if GENDERS[i] == "male":  # другой цвет одежды
                 tint(objs, (.45, .5, 1.0))
-        else:
+        elif models[i] not in BASE_ANIM_MODELS:       # hero не перекрашиваем
             tint(objs, TINTS[(n + i) % len(TINTS)])   # перекраска одежды
-    pen = table_set() if seated else None
+    # hero (VRoid ~1.57 м) сидит ниже кресел KayKit — опускаем сиденье её стула
+    pen = table_set(tuple(.425 if m == "hero" else .47 for m in models)) if seated else None
     if seated:  # старый большой стол за спинами не нужен
         for o in list(bpy.data.objects):
             if o.name.startswith("table_medium_long"):
@@ -682,7 +751,7 @@ for n, sc in enumerate(data["scenes"]):
     for f in range(frames):
         t, k = f / FPS, f / frames
         if seated and all(c[2] is not None and not isinstance(c[2], dict) for c in chars):
-            dialog_frame(sc, n, chars, cam, pen, t, k)
+            dialog_frame(sc, n, chars, cam, pen, t, k, models)
             if title:
                 e = min(t / .5, 1)
                 title.scale = tuple(v * e * .8 for v in t_scale)
@@ -690,6 +759,7 @@ for n, sc in enumerate(data["scenes"]):
             s.render.filepath = os.path.join(out, "s%03d" % n, "%05d.png" % f)
             bpy.ops.render.render(write_still=True)
             continue
+        snaps = []
         for i, (c, root, rig, actions, objs) in enumerate(chars):
             act = c.get("action", "stand")
             side = (-1 if i == 0 else 1) if len(chars) > 1 else 0
@@ -714,11 +784,21 @@ for n, sc in enumerate(data["scenes"]):
                 if t < delay:
                     play(rig, actions, ANIM["stand"], t)
                 else:
-                    play(rig, actions, anim_name(act, n, i), t - delay, True)
+                    name = anim_name(act, n, i, models[i])
+                    clip = next((x for x in actions if x.name.startswith(name)), None)
+                    rest = max(sc["duration"] - delay, .1)
+                    clip_len = max((clip.frame_range[1] - clip.frame_range[0]) / 24, .1) if clip else 0
+                    # длинные клипы Mixamo (Jump, PickUp, Throw) чуть ускоряем, чтобы успели доиграть
+                    speed = min(max(1.0, clip_len / rest), 1.6)
+                    play(rig, actions, name, t - delay, True, speed)
             else:
                 a = ANIM["stand"] if act in ("walk", "run") and not moving \
-                    else anim_name(act, n, i)
+                    else anim_name(act, n, i, models[i])
                 play(rig, actions, a, t + i * .4)
+            if not isinstance(rig, dict):  # снимок сразу, до frame_set следующего героя
+                snaps.append((rig, snap_pose(rig)))
+        for rig, snap in snaps:              # каждый герой рендерится на своём кадре
+            freeze_pose(rig, snap)
         # камера: wide едет с боку, close плавно наезжает на говорящего (без рывка)
         wide = Vector((2.2 * (k - .5) * (-1) ** n, -13 + 2 * k, 3.2))
         target = Vector((0, 0, 1.5))
@@ -735,9 +815,18 @@ for n, sc in enumerate(data["scenes"]):
         since = t - sc["duration"] * .35
         if hero in ONCE and since > 0:  # резкий наезд на трюк
             z = min(since / .25, 1)
-            goal = Vector((chars[sp][1].location.x, 0, .7 if hero == "fall" else 1.6))
+            gx, gy = chars[sp][1].location.x, 0.0
+            rig_sp = chars[sp][2]
+            if not isinstance(rig_sp, dict):   # камера следит за корпусом (трюки уводят героя)
+                pb = next((rig_sp.pose.bones[b] for b in ("J_Bip_C_Chest", "J_Bip_C_Spine", "chest", "spine")
+                           if b in rig_sp.pose.bones), None)
+                if pb is not None:
+                    bpy.context.view_layer.update()
+                    w = rig_sp.matrix_world @ ((pb.head + pb.tail) * .5)
+                    gx, gy = w.x, w.y
+            goal = Vector((gx, gy * .4, .7 if hero == "fall" else 1.6))
             target = target.lerp(goal, z)
-            cam.location = cam.location.lerp(Vector((goal.x * 1.3, -6.5, 2.6)), z)
+            cam.location = cam.location.lerp(Vector((gx * 1.15, -6.5, 2.6)), z)
         cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
         if title:                             # заголовок: выпрыгивает за 0.5 с и слегка покачивается
             p = min(t / .5, 1)

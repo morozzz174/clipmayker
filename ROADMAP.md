@@ -287,3 +287,71 @@ Cohere, Groq и выключенной Ollama сработал fallback прав
 (9 провайдеров), `ai_status(Cloudflare)` HTTP 200, боевой прогон
 `--topic --ai cloudflare --script-only` (сценарий от Cloudflare без фолбэка),
 рендер `cm_chars_test.mp4` и просмотр кадров.
+
+### 11. VRoid-героиня hero с анимациями Mixamo — СДЕЛАНО (версия 1.5.3)
+
+- [x] **Сборка модели** (`mixamo/build_hero.py`, локально, не в git): из
+  `Hero.blend` (VRoid-аватар, 17 мешей, 113 костей `J_Bip_*`) и 13 FBX-клипов
+  Mixamo (30 fps) собирается `assets/hero.glb` (1 skin, 13 действий, 399
+  morph targets). Mixamo сохраняет VRoid-скелет, меши, материалы и shape keys
+  — ретаргетинг не нужен. Клипы пересчитаны 30→24 fps с сохранением
+  длительности (`x = 1 + (x - 1) * 0.8`); для `Walking_A`, `Running_A`, `Throw`
+  убран уход корня по X/Y (in-place); `Lie_Idle` опущен по Z на −0.6 (лежит на
+  полу); `arm.rotation_mode = "XYZ"` (иначе после glTF-импорта объектные
+  keyframes `rotation_quaternion` не совпадали с euler).
+  Маппинг Mixamo → базовые имена KayKit: Idle, Walking_A, Running_A,
+  Interact (Talking), Cheer (Waving), Sit_Chair_Idle (Sitting),
+  Jump_Full_Short (Jump), Death_A (Falling Down), Unarmed_Melee_Attack_Punch_A
+  (Quad Punch), PickUp (Pull Plant), Throw (Throwing), Dodge_Backward
+  (Terrified), Lie_Idle (Laying Nodding).
+- [x] **Интеграция в `scene3d.py`**: `FEMALE_MODELS = ("hero", "Rogue", "Mage")`,
+  если `hero` есть в `FILES` (иначе — прежние Rogue/Mage, fallback для других
+  ПК без `assets/hero.glb`); в диалогах female-роль всегда hero
+  (`fem = "hero" if "hero" in FILES else "Rogue"`), male — `Rogue_Hooded`.
+  `BASE_ANIM_MODELS = ("hero",)` — у hero только базовые клипы `ANIM` (без
+  вариантов KayKit `Use_Item/Spellcast_Raise/Walking_B...`); `MODEL_SCALE =
+  {"hero": 1.2}`; `tint()` для hero пропускается (родные текстуры).
+- [x] **Мимика hero**: вместо кубов-бровей KayKit — shape keys лица VRoid
+  (`Fcl_ALL_Joy/Sorrow/Surprised/Angry/Fear/...`): `MOOD_KEYS` и `vroid_mood`
+  выставляют эмоцию сцены на морф-таргетах.
+- [x] **Кадровая интерференция**: `snap_pose(rig)` сохраняет loc/rot_euler/
+  rot_quat/scale и `matrix_basis` всех костей, `freeze_pose(rig, snap)` снимает
+  action и статически применяет снимок. В основном цикле снимок берётся сразу
+  после `play()` каждого героя (до `frame_set` следующего), после цикла все
+  риги замораживаются. Раньше `play()` второго героя переоценивал риг первого
+  на чужом кадре — ломались ONCE-трюки и посадка.
+- [x] **Тайминг ONCE-клипов**: `play(..., once, speed)`; для ONCE
+  `speed = min(max(1.0, clip_len / rest), 1.6)`, `rest = max(duration - delay,
+  .1)`, `clip_len = (frame_range[1] - frame_range[0]) / 24` — длинные клипы
+  Mixamo (Jump 2.58 с, PickUp 4.67 с, Throw 5.54 с) успевают доиграть до
+  стоячей позы; короткие клипы KayKit (≤1.5 с) — speed=1.0.
+- [x] **Камера трюка** следит за корпусом: `pb` — первая из
+  `J_Bip_C_Chest/J_Bip_C_Spine/chest/spine`, `w = rig.matrix_world @
+  ((pb.head + pb.tail) * .5)`, `goal = Vector((gx, gy * .4, .7 if hero ==
+  "fall" else 1.6))`, `cam.location` lerp к `(gx * 1.15, -6.5, 2.6)`.
+- [x] **Диалог за столом** (`dialog_frame`): сидение `Sit_Chair_Idle` →
+  `snap_pose` (полный снимок с объектным transform), затем `freeze_pose` и
+  наложение только ARM-костей из `Interact` (спикер) или `Dodge_Backward`
+  (реакция в последней сцене, `k > .65`). Раньше объектный transform hero
+  оставался от `Interact`/`Dodge` — она «висела» над стулом. Посадка hero:
+  `root.location = (side * 1.53, .07, 0)`, `root.rotation_euler.z =
+  -side * radians(70)`; KayKit — `(side * 1.15, 0, 0)`; `table_set(seat_z)` —
+  сиденье под hero 0.425, под KayKit 0.47. Для hero-спикера в n > 0 камера
+  ближе и целится в лицо (`J_Bip_C_Head` + 0.12): `pos = (side * -.15,
+  -3.7 + near, 1.55)`, `near = 1.0 * k` для close/последней сцены, иначе
+  `.5 * k`; для KayKit — прежняя камера. В реакционной фазе камера на
+  `who = 1 - sp` (hero-реактор тоже корректен).
+- [x] **Служебный `Icosphere`** в GLB — объект glTF-импортёра (коллекция
+  `glTF_not_exported`, `hide_render`) — не трогается.
+- [x] **Версия 1.5.3**: `VERSION`, `APP_VERSION` в `app.py`, строка версии и
+  раздел 3D в README; `/mixamo/` добавлен в `.gitignore` (исходники и
+  `assets/hero.glb` в git не входят).
+
+Критерий готовности: в 3D-роликах женские роли играет VRoid-героиня hero с
+живыми анимациями Mixamo и мимикой shape keys; диалоги за столом, трюки
+(прыжок/падение/подъём/бросок/испуг), камера и тайминг ONCE корректны; без
+`assets/hero.glb` работает прежний fallback Rogue/Mage. Проверено рендерами
+EEVEE 480p/720p (`hero_test1..9`: 13 действий, диалоги 3–4 сцены, male-male
+без hero, hero как второй персонаж с ONCE-трюком), `py_compile
+scene3d.py/app.py`, `scripts\check.ps1` (9 провайдеров, код 0),
+`check_for_updates()`.

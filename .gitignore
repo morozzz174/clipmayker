@@ -37,6 +37,8 @@ files.zip
 
 # Models KayKit and batch processing (assets and duplicates)
 /assets/
+# исходники Mixamo и скрипт сборки hero.glb (локально, не в git)
+/mixamo/
 /sources/
 /cartoons/
 .aider*
