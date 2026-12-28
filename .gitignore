@@ -36,7 +36,9 @@ files.zip
 *ключ*
 
 # Models KayKit and batch processing (assets and duplicates)
-/assets/
+/assets/*
+# уникальная героиня hero хранится в репозитории, чтобы не копировать её вручную
+!/assets/hero.glb
 # исходники Mixamo и скрипт сборки hero.glb (локально, не в git)
 /mixamo/
 /sources/

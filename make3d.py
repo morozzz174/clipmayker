@@ -11,6 +11,8 @@ LOCS = {"park": "парк лес природ дач отдых", "street": "у�
         "workshop": "труб металл завод цех", "office": "офис договор отчет отчёт клиент работ"}
 ACTS = ("walk", "talk", "wave", "stand", "sit", "run", "jump", "fall",
         "punch", "pickup", "throw", "scared", "lie")
+# максимум сцен в ИИ-ролике по промту: при 60 с хватает на все 13 движений hero и смену локаций
+TOPIC_MAX_SCENES = 14
 STUNTS = {"fall": ("БУМ!", "sine=f=70:d=0.5,volume=4"),
           "punch": ("БАЦ!", "anoisesrc=d=0.2:c=brown,volume=3"),
           "jump": ("ОП!", "aevalsrc=0.5*sin(2*PI*(300*t+900*t*t)):d=0.4"),
@@ -109,6 +111,9 @@ def normalize(sc, text, i, start, end):
             out["shot"] = sc["shot"]
         if sc.get("focus") in (0, 1, "0", "1"):
             out["focus"] = int(sc["focus"])
+        g = str(sc.get("gender") or "").strip().lower()
+        if g in ("female", "male"):
+            out["gender"] = g
         chars = []
         for j, c in enumerate((sc.get("characters") or [])[:2]):
             if not isinstance(c, dict) or c.get("action") not in ACTS:
@@ -226,7 +231,7 @@ TOPIC_FALLBACK = [
 
 def topic_direct(prompt, seconds, chat):
     """Сценарий самостоятельного 3D-ролика по промту/теме (без исходного видео)."""
-    n = max(3, min(8, round(seconds / 4)))
+    n = max(3, min(TOPIC_MAX_SCENES, round(seconds / 4)))
     system = (
         'Ты сценарист, режиссёр и звукорежиссёр короткометражного 3D-мультфильма. '
         f'По идее/промту пользователя придумай ЦЕЛЬНУЮ историю на ~{seconds} секунд '
@@ -235,8 +240,9 @@ def topic_direct(prompt, seconds, chat):
         '"voice":"голос рассказчика или персонажа",'
         '"scenes":[{"duration":5,"speech":"реплика или закадровый текст сцены, 1-2 коротких предложения по-русски",'
         '"location":"park|street|room|warehouse|workshop|office",'
-        '"shot":"wide|close","focus":0,'
-        ' (focus — кто произносит реплику: 0 женщина, 1 мужчина; чередуй в диалоге) '
+        '"shot":"wide|close","focus":0,"gender":"female|male",'
+        ' (focus — кто произносит реплику: 0 женщина, 1 мужчина; чередуй в диалоге; '
+        'gender — пол говорящего: female — девушка, male — мужчина) '
         '"characters":[{"action":"walk|talk|wave|stand|sit|run|jump|fall|punch|pickup|throw|scared|lie",'
         '"emotion":"neutral|happy|sad|surprised|angry|scared|determined"}],'
         '"sfx":["1-4 слышимых звука действия/предмета по-русски: шаги, скрип двери, звон стекла, удар"],'
@@ -245,6 +251,8 @@ def topic_direct(prompt, seconds, chat):
         'в КАЖДОЙ сцене обязательно есть непустой speech на русском, связанный с историей; '
         'история должна быть последовательной: начало, развитие, кульминация и финал; '
         'персонажей от 1 до 2; действия и эмоции должны совпадать со смыслом speech; '
+        'действия персонажей разнообразь от сцены к сцене; '
+        'gender — пол говорящего (female — девушка, male — мужчина); '
         'звуки sfx/ambient/music должны соответствовать происходящему; '
         'локацию меняй только при смене места действия; wide и close чередуй.'
     )
@@ -291,7 +299,7 @@ def topic_plan(prompt, seconds, chat=None, log=None):
     if ready:
         return ready
     seconds = max(4.0, min(120.0, float(seconds or 20.0)))
-    n = max(3, min(8, round(seconds / 4)))
+    n = max(3, min(TOPIC_MAX_SCENES, round(seconds / 4)))
     raw = {}
     if chat:
         try:
@@ -306,7 +314,8 @@ def topic_plan(prompt, seconds, chat=None, log=None):
     good = [r for r in ai_scenes if isinstance(r, dict) and any(
         str(r.get(k) or "").strip() for k in ("speech", "text", "narration", "voiceover", "line"))]
     if len(good) >= 2:
-        ai_scenes, n = good[:8], len(good[:8])
+        ai_scenes = good[:TOPIC_MAX_SCENES]
+        n = len(ai_scenes)
     fallback_speeches, topic = _topic_speeches(prompt, n)
     rows = []
     for i in range(n):

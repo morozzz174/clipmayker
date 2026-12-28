@@ -44,8 +44,11 @@ def cast_models(sc, n):
     """
     g = str(sc.get("gender") or "").strip().lower()
     focus = 1 if str(sc.get("focus") or "0") == "1" else 0
+    cnt = min(2, len(sc.get("characters") or []) or 1)
+    if g == "female" and cnt == 1 and "hero" in FILES:
+        return ["hero"]                      # единственная героиня в кадре — всегда hero
     out = []
-    for i in range(min(2, len(sc.get("characters") or []) or 1)):
+    for i in range(cnt):
         if g in ("male", "female"):
             pool = (MALE_MODELS if g == "male" else FEMALE_MODELS) if i == focus else \
                    (FEMALE_MODELS if g == "male" else MALE_MODELS)
