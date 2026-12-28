@@ -36,9 +36,30 @@ files.zip
 *ключ*
 
 # Models KayKit and batch processing (assets and duplicates)
+# в репозитории: героиня hero и KayKit в glTF-версии (чтобы не копировать вручную)
 /assets/*
-# уникальная героиня hero хранится в репозитории, чтобы не копировать её вручную
 !/assets/hero.glb
+!/assets/README.md
+!/assets/chars/
+!/assets/city/
+!/assets/furniture/
+# тяжёлые исходники KayKit (FBX/OBJ/Unity-дубли, превью) локальные, не в git
+/assets/**/fbx/
+/assets/**/fbx(unity)/
+/assets/**/obj/
+/assets/**/Samples/
+/assets/chars/**/Assets/
+/assets/chars/**/Textures/
+/assets/**/texture/
+/assets/**/contents.png
+/assets/**/sample.png
+/assets/**/*.url
+# служебные файлы вложенных репозиториев KayKit (локальные, не в git)
+/assets/*/.git*
+/assets/*/README.md
+/assets/*/LICENSE.txt
+/assets/*/icon.png
+/assets/*/addons/*/Assets/LICENSE.txt
 # исходники Mixamo и скрипт сборки hero.glb (локально, не в git)
 /mixamo/
 /sources/

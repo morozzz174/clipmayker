@@ -647,33 +647,60 @@ def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None):
     return audio, cap
 
 
-def _run_tool(cmd, cwd=None, label="", stop_event=None, env=None):
+def _run_tool(cmd, cwd=None, label="", stop_event=None, env=None, on_line=None):
     core.check_stop_event(stop_event)
-    if stop_event is None:
+    if stop_event is None and on_line is None:
         p = subprocess.run(cmd, cwd=cwd, env=env)
         if p.returncode:
             raise RuntimeError(f"{label}: код {p.returncode}")
         return
+    # вывод читается построчно в отдельном потоке: on_line получает строки сразу
+    # (по ним виден прогресс Blender), а хвост вывода сохраняется для текста ошибки
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out:
-        p = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, env=env,
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env=env, text=True, encoding="utf-8", errors="replace",
                              creationflags=getattr(core, "NOWIN", 0))
-        while p.poll() is None:
-            if stop_event.is_set():
-                p.terminate()
+
+        def pump():
+            try:
+                for raw in iter(p.stdout.readline, ""):
+                    out.write(raw)
+                    out.flush()
+                    if on_line:
+                        try:
+                            on_line(raw.rstrip("\r\n"))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
                 try:
-                    p.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait(timeout=3)
-                raise core.StopRequested(f"{label} остановлен")
-            time.sleep(.2)
+                    p.stdout.close()
+                except Exception:
+                    pass
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        try:
+            while p.poll() is None:
+                if stop_event is not None and stop_event.is_set():
+                    p.terminate()
+                    try:
+                        p.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=3)
+                    raise core.StopRequested(f"{label} остановлен")
+                time.sleep(.1)
+        finally:
+            reader.join(timeout=5)
         if p.returncode:
             out.seek(0)
             tail = "\n".join(out.read().splitlines()[-12:])
             raise RuntimeError(f"{label}: код {p.returncode}\n{tail}")
 
 
-def blender_with_fallback(cmd, cwd, log=None, stop_event=None):
+def blender_with_fallback(cmd, cwd, log=None, stop_event=None, on_line=None):
     """Запуск Blender со ступенчатым откатом для слабой видеокарты:
     eevee → без теней → Cycles (CPU) → Workbench."""
     log = log or (lambda m: None)
@@ -691,7 +718,8 @@ def blender_with_fallback(cmd, cwd, log=None, stop_event=None):
         if mode:
             env["CLIPMAKER_3D_SAFE"] = "1"
         try:
-            _run_tool(cmd, cwd=cwd, label="Blender", stop_event=stop_event, env=env)
+            _run_tool(cmd, cwd=cwd, label="Blender", stop_event=stop_event, env=env,
+                      on_line=on_line)
             if idx:
                 log(f"Blender отрендерил сцены в режиме «{tag}» (аварийный движок).")
             break
@@ -705,6 +733,16 @@ def blender_with_fallback(cmd, cwd, log=None, stop_event=None):
                 f"({str(e).splitlines()[0][:150]}) — пробую «{nxt}»…")
 
 
+def _fmt_eta(sec):
+    """Оставшееся время по-человечески: «45 с», «2 мин 05 с», «1 ч 12 мин»."""
+    sec = int(round(max(0.0, float(sec))))
+    if sec < 60:
+        return f"{sec} с"
+    if sec < 3600:
+        return f"{sec // 60} мин {sec % 60:02d} с"
+    return f"{sec // 3600} ч {(sec % 3600) // 60:02d} мин"
+
+
 def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
                  log=None, progress=None, stop_event=None, title=""):
     log = log or (lambda m: None)
@@ -716,9 +754,84 @@ def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
     here = os.path.dirname(os.path.abspath(__file__))
     cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1",
            "-P", os.path.join(here, "scene3d.py"), "--", job, wd]
-    blender_with_fallback(cmd, here, log=log, stop_event=stop_event)
     n = len(scenes)
+    frames_of = [max(1, round(float(sc["duration"]) * fps)) for sc in scenes]
+    starts = [0]
+    for k in frames_of:
+        starts.append(starts[-1] + k)
+    total_frames = max(1, starts[-1])
+    # Blender занимает 28..78 % общего прогресса, сборка ffmpeg — 78..92 %,
+    # финальная склейка — 94..100 %. scene3d.py печатает SCENE_START / SCENE_BEGIN /
+    # FRAME_DONE / SCENE_DONE, по ним считаем проценты, сцену, кадр и ETA.
+    st = {"t0": time.monotonic(), "last_log": 0.0, "done": 0, "total": max(1, n), "loc": ""}
+
+    def pct_at(done):
+        return 28 + int(50 * min(max(0, done), total_frames) / total_frames)
+
+    def eta_text(now, done):
+        el = now - st["t0"]
+        if done < 2 or el < 2.0 or done >= total_frames:
+            return ""                        # по одному кадру оценка ещё слишком грубая
+        rate = done / el                     # кадров в секунду с учётом подготовки сцен
+        return _fmt_eta((total_frames - done) / rate) if rate > 0 else ""
+
+    def on_blender(line):
+        parts = (line or "").strip().split()
+        if not parts:
+            return
+        tag, now = parts[0], time.monotonic()
+        try:
+            if tag == "SCENE_START" and len(parts) >= 3:
+                sn, tot = int(parts[1]), int(parts[2])
+                if sn <= 1:                  # начался рендер (или заново после отката движка)
+                    st["t0"], st["last_log"] = now, 0.0
+                st["scene"], st["total"], st["loc"] = sn, max(1, tot), ""
+                st["done"] = starts[sn - 1] if 1 <= sn <= n else 0
+                pct = pct_at(st["done"])
+                progress(pct)
+                log(f"Рендер 3D-сцен: сцена {sn}/{st['total']} — подготовка сцены… ({pct}%)")
+                st["last_log"] = now
+            elif tag == "SCENE_BEGIN" and len(parts) >= 6:
+                sn, tot, frames = int(parts[1]), int(parts[2]), int(parts[3])
+                st["scene"], st["total"], st["loc"] = sn, max(1, tot), parts[4]
+                st["done"] = starts[sn - 1] if 1 <= sn <= n else 0
+                pct = pct_at(st["done"])
+                progress(pct)
+                eta = eta_text(now, st["done"])
+                log(f"Рендер 3D-сцен: сцена {sn}/{st['total']} ({parts[4]}), кадров {frames} — "
+                    f"{pct}%" + (f", осталось ~{eta}" if eta else ""))
+                st["last_log"] = now
+            elif tag == "FRAME_DONE" and len(parts) >= 5:
+                sn, tot, fr, frames = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+                st["scene"], st["total"] = sn, max(1, tot)
+                st["done"] = (starts[sn - 1] if 1 <= sn <= n else 0) + fr
+                pct = pct_at(st["done"])
+                progress(pct)
+                if fr < frames and now - st["last_log"] >= 1.0:   # последний кадр отметит SCENE_DONE
+                    st["last_log"] = now
+                    eta = eta_text(now, st["done"])
+                    loc = f" ({st['loc']})" if st["loc"] else ""
+                    log(f"Рендер 3D-сцен: сцена {sn}/{st['total']}{loc}, кадр {fr}/{frames} — "
+                        f"{pct}%" + (f", осталось ~{eta}" if eta else ""))
+            elif tag == "SCENE_DONE" and len(parts) >= 3:
+                sn, tot = int(parts[1]), int(parts[2])
+                st["scene"], st["total"] = sn, max(1, tot)
+                st["done"] = starts[sn] if 1 <= sn <= n else total_frames
+                pct = pct_at(st["done"])
+                progress(pct)
+                eta = eta_text(now, st["done"])
+                loc = f" ({st['loc']})" if st["loc"] else ""
+                log(f"Рендер 3D-сцен: сцена {sn}/{st['total']}{loc} готова — {pct}%"
+                    + (f", осталось ~{eta}" if eta else ""))
+                st["last_log"] = now
+        except (ValueError, IndexError):
+            pass
+
+    blender_with_fallback(cmd, here, log=log, stop_event=stop_event, on_line=on_blender)
+    progress(78)
     parts = []
+    if n:
+        log(f"Blender отрендерил все сцены — собираю видео (ffmpeg, {n} шт.)…")
     for i, sc in enumerate(scenes):
         d = float(sc["duration"])
         fade = f"fade=in:d=0.3,fade=out:st={max(0, d - 0.3):.2f}:d=0.3,scale=1080:1920"
@@ -726,10 +839,13 @@ def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
                    "-vf", fade, "-pix_fmt", "yuv420p", f"p{i}.mp4"],
                   cwd=wd, label="ffmpeg", stop_event=stop_event)
         parts.append(f"file 'p{i}.mp4'")
-        progress(32 + int(52 * (i + 1) / max(1, n)))
+        pct = 78 + int(14 * (i + 1) / max(1, n))
+        progress(pct)
+        log(f"Сборка ролика: сцена {i + 1}/{n} — {pct}%")
     with open(os.path.join(wd, "list.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(parts))
     log("Сборка ролика: видео + озвучка + звук + субтитры…")
+    progress(94)
     vf = f"subtitles={os.path.basename(cap)}:force_style='FontSize=14,MarginV=40'"
     fx, offset = [], 0.0
     for sc in scenes:

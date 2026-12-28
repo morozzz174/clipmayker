@@ -358,6 +358,36 @@ Cohere, Groq и выключенной Ollama сработал fallback прав
   поднят с 8 до 14 (`TOPIC_MAX_SCENES`): при 60 с один промт показывает все
   13 движений героини и все 6 локаций. Проверено: сценарий по промту-шоукейсу
   (14 сцен, все 13 действий, 6 локаций), рендер выборочных сцен.
+- [x] **1.5.5 — KayKit в репозитории и живой прогресс рендера**:
+  - в git добавлены только glTF-версии KayKit (~19,8 МБ, 201 файл):
+    `assets/chars/.../Characters/gltf` (5 `.glb` + 4 `.png`), `LICENSE.txt`,
+    `assets/city/.../Assets/gltf` (41 `.gltf` + 41 `.bin` + текстура),
+    `assets/furniture/.../Assets/gltf` (53 `.gltf` + 53 `.bin` + текстура) и
+    `assets/README.md`; всего с `assets/hero.glb` в репо ~37 МБ моделей.
+    `assets/chars`, `assets/city`, `assets/furniture` — вложенные клоны KayKit,
+    поэтому файлы добавлены в обход gitlink через `git hash-object -w` +
+    `git update-index --add --index-info` (mode 100644, без submodule); сами
+    вложенные `.git` не тронуты. `.gitignore`: `/assets/*` + исключения
+    `!/assets/hero.glb`, `!/assets/README.md`, `!/assets/chars/`, `!/assets/city/`,
+    `!/assets/furniture/`; игнорируются FBX/OBJ/Unity-дубли, `Samples/`,
+    `Textures/`, превью и служебные файлы вложенных репо (`.gitattributes`,
+    `.gitignore`, `README.md`, `icon.png` и т.п.), `/mixamo/` — локально.
+  - живой прогресс 3D-рендера: `scene3d.py` печатает `SCENE_START n total`,
+    `SCENE_BEGIN n total frames loc shot`, `FRAME_DONE n total frame frames`
+    (в обеих ветках рендера — диалог и обычная) и `SCENE_DONE`; `make3d._run_tool`
+    получил `on_line` (Popen с `stdout=PIPE`, поток-читатель, temp-файл для
+    хвоста ошибки, остановка по `stop_event`), `blender_with_fallback` пробрасывает
+    `on_line`; `render_topic` парсит метки: Blender 28→78% по кадрам (сброс
+    `t0`/процентов на `SCENE_START 1` при откате движка), сцены ffmpeg 78→92%
+    (строка на сцену), финальная склейка 94→97→100%. Сообщения вида
+    `Рендер 3D-сцен: сцена 3/14 (office), кадр 18/64 — 37%, осталось ~1 мин 05 с`
+    (не чаще 1 раза в секунду, ETA `_fmt_eta` по средней скорости кадров/с);
+    `editor._is_dl_progress` дополнительно троттлит частые строки кадров в
+    журнале (не чаще раза в 3 с), статусная строка обновляется каждую секунду.
+  - проверено: `py_compile`, `scripts\check.ps1` (9 провайдеров, код 0);
+    `render_topic` на 3 сценах (15 кадров, 480p EEVEE) — проценты
+    28→31→34→…→78→82→87→92→94→97, в логах сцена/локация/кадр/ETA, MP4 собран;
+    `_run_tool` — построчный `on_line`, хвост ошибки, остановка `StopRequested`.
 
 Критерий готовности: в 3D-роликах женские роли играет VRoid-героиня hero с
 живыми анимациями Mixamo и мимикой shape keys; диалоги за столом, трюки

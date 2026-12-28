@@ -646,7 +646,9 @@ def dialog_frame(sc, n, chars, cam, pen, t, k, models):
     cam.rotation_euler = (aim - pos).to_track_quat("-Z", "Y").to_euler()
 
 
+TOTAL = len(data["scenes"])
 for n, sc in enumerate(data["scenes"]):
+    print("SCENE_START", n + 1, TOTAL, flush=True)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     s = bpy.context.scene
     s.render.fps = 24
@@ -750,6 +752,7 @@ for n, sc in enumerate(data["scenes"]):
     s.collection.objects.link(cam)
     s.camera, cam.data.lens = cam, 55
     frames = max(1, round(sc["duration"] * FPS))
+    print("SCENE_BEGIN", n + 1, TOTAL, frames, sc.get("location", ""), sc.get("shot", ""), flush=True)
     sp = 1 if str(sc.get("focus")) == "1" and len(chars) > 1 else 0
     for f in range(frames):
         t, k = f / FPS, f / frames
@@ -761,6 +764,7 @@ for n, sc in enumerate(data["scenes"]):
                 title.location.z = 3.7
             s.render.filepath = os.path.join(out, "s%03d" % n, "%05d.png" % f)
             bpy.ops.render.render(write_still=True)
+            print("FRAME_DONE", n + 1, TOTAL, f + 1, frames, flush=True)
             continue
         snaps = []
         for i, (c, root, rig, actions, objs) in enumerate(chars):
@@ -838,4 +842,5 @@ for n, sc in enumerate(data["scenes"]):
             title.location.z = 4.4 + .08 * math.sin(t * 2.2)
         s.render.filepath = os.path.join(out, "s%03d" % n, "%05d.png" % f)
         bpy.ops.render.render(write_still=True)
-    print("SCENE_DONE", n + 1, len(data["scenes"]), flush=True)
+        print("FRAME_DONE", n + 1, TOTAL, f + 1, frames, flush=True)
+    print("SCENE_DONE", n + 1, TOTAL, flush=True)

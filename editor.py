@@ -1620,7 +1620,10 @@ class Main(QMainWindow):
 
     @staticmethod
     def _is_dl_progress(msg):
-        return msg.startswith("Скачиваю видео…") and "%" in msg
+        if msg.startswith("Скачиваю видео…") and "%" in msg:
+            return True
+        # частые строки прогресса 3D-рендера («…, кадр 18/64 — 37%…»): в журнал не чаще раза в 3 с
+        return msg.startswith("Рендер 3D-сцен: сцена ") and ", кадр " in msg and "%" in msg
 
     def on_msg(self, msg):
         m = " ".join(str(msg).split())
