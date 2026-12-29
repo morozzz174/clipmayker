@@ -14,6 +14,9 @@ LOCS = {"park": "парк лес природ дач отдых", "street": "у�
         "spaceport": "космодром ангар ракета шаттл космос"}
 ACTS = ("walk", "talk", "wave", "stand", "sit", "run", "jump", "fall",
         "punch", "pickup", "throw", "scared", "lie")
+CAMERAS = ("follow", "orbit", "dolly", "handheld", "static")
+CAMERA_CYCLE = ("follow", "orbit", "dolly", "handheld")
+FPS_DEFAULT = 24
 # максимум сцен в ИИ-ролике по промту: при 60 с хватает на все 13 движений hero и смену локаций
 TOPIC_MAX_SCENES = 14
 STUNTS = {"fall": ("БУМ!", "sine=f=70:d=0.5,volume=4"),
@@ -61,6 +64,7 @@ def rules(text, i):
     a1 = "walk" if i % 3 == 0 else "talk"
     a2 = "wave" if i == 0 else "stand"
     return {"location": loc, "shot": "close" if i % 2 else "wide", "focus": 0,
+            "camera": CAMERA_CYCLE[i % len(CAMERA_CYCLE)],
             "characters": [{"action": a1, "emotion": "happy" if i % 2 == 0 else "neutral"},
                            {"action": a2, "emotion": "neutral"}],
             "sfx": [SFX_ACTION.get(a1, "шаги"), SFX_ACTION.get(a2, "дыхание")],
@@ -118,6 +122,9 @@ def normalize(sc, text, i, start, end):
             out["shot"] = sc["shot"]
         if sc.get("focus") in (0, 1, "0", "1"):
             out["focus"] = int(sc["focus"])
+        cam = str(sc.get("camera") or "").strip().lower()
+        if cam in CAMERAS:
+            out["camera"] = cam
         g = str(sc.get("gender") or "").strip().lower()
         if g in ("female", "male"):
             out["gender"] = g
@@ -158,7 +165,7 @@ def direct(texts, chat):
         'так, будто это связный мультфильм. Верни ТОЛЬКО JSON без пояснений:\n'
         '{"title":"название ролика","style":"краткое описание визуального стиля",'
         '"scenes":[{"location":"park|street|room|warehouse|workshop|office|beach|forest|lab|spaceport",'
-        '"shot":"wide|close","focus":0,'
+        '"shot":"wide|close","focus":0,"camera":"follow|orbit|dolly|handheld|static",'
         '"characters":[{"action":"walk|talk|wave|stand|sit|run|jump|fall|punch|pickup|throw|scared|lie",'
         '"emotion":"neutral|happy|sad|surprised|angry|scared|determined"}],'
         '"sfx":["1-4 коротких звука действия/предмета по-русски, например: шаги, скрип двери, удар, звон стекла"],'
@@ -167,6 +174,8 @@ def direct(texts, chat):
         'Правила: сцен РОВНО столько же, сколько фраз; персонажей от 1 до 2; '
         'действие каждого персонажа должно соответствовать смыслу фразы; '
         'sfx и ambient должны быть слышимыми звуками, связанными с действием; '
+        'камера: follow — плавно следует за говорящим героем, orbit — облёт, '
+        'dolly — наезд, handheld — ручная с лёгким покачиванием, static — статичный план; '
         'локацию меняй только при смене темы; wide и close чередуй; '
         'не добавляй реплики, которых нет в исходной фразе.'
     )
@@ -197,7 +206,7 @@ def save_script(base, data):
              f"Источник: {data.get('source', '')}", ""]
     for n, sc in enumerate(data.get("scenes", []), 1):
         lines.append(f"Сцена {n} ({sc.get('start', 0):.1f}–{sc.get('end', 0):.1f} с, "
-                     f"{sc.get('location')} / {sc.get('shot')}):")
+                     f"{sc.get('location')} / {sc.get('shot')} / камера {sc.get('camera') or 'follow'}):")
         lines.append(f"  Речь: {sc.get('speech', '')}")
         acts = []
         for j, c in enumerate(sc.get("characters") or [], 1):
@@ -248,6 +257,7 @@ def topic_direct(prompt, seconds, chat):
         '"scenes":[{"duration":5,"speech":"реплика или закадровый текст сцены, 1-2 коротких предложения по-русски",'
         '"location":"park|street|room|warehouse|workshop|office|beach|forest|lab|spaceport",'
         '"shot":"wide|close","focus":0,"gender":"female|male",'
+        '"camera":"follow|orbit|dolly|handheld|static",'
         ' (focus — кто произносит реплику: 0 женщина, 1 мужчина; чередуй в диалоге; '
         'gender — пол говорящего: female — девушка, male — мужчина) '
         '"characters":[{"action":"walk|talk|wave|stand|sit|run|jump|fall|punch|pickup|throw|scared|lie",'
@@ -261,6 +271,8 @@ def topic_direct(prompt, seconds, chat):
         'действия персонажей разнообразь от сцены к сцене; '
         'gender — пол говорящего (female — девушка, male — мужчина); '
         'звуки sfx/ambient/music должны соответствовать происходящему; '
+        'camera: follow — плавно следует за говорящим героем, orbit — облёт, '
+        'dolly — наезд, handheld — ручная с лёгким покачиванием, static — статичный план; '
         'локацию меняй только при смене места действия; wide и close чередуй.'
     )
     user = f"Идея/промт пользователя:\n{prompt[:5000]}\n\nДлительность: ~{seconds} с. Сцен: {n}."
@@ -295,15 +307,20 @@ def _topic_speeches(prompt, n):
     return out, topic
 
 
-def topic_plan(prompt, seconds, chat=None, log=None):
+def topic_plan(prompt, seconds, chat=None, log=None, fps=FPS_DEFAULT):
     """План ролика по идее: ИИ-сценарий, а при сбое — связные сцены по правилам."""
     log = log or (lambda m: None)
+    try:
+        fps = max(8, min(60, int(fps or FPS_DEFAULT)))
+    except (TypeError, ValueError):
+        fps = FPS_DEFAULT
     prompt = " ".join(str(prompt or "").split())
     if not prompt:
         raise ValueError("Введите промт или тему ролика")
     import screenplay
     ready = screenplay.plan(prompt, normalize)
     if ready:
+        ready["fps"] = fps
         return ready
     seconds = max(4.0, min(120.0, float(seconds or 20.0)))
     n = max(3, min(TOPIC_MAX_SCENES, round(seconds / 4)))
@@ -360,7 +377,7 @@ def topic_plan(prompt, seconds, chat=None, log=None):
             "voice": (str(raw.get("voice") or "").strip()[:120] if isinstance(raw, dict) else "")
                      or "голос рассказчика",
             "prompt": prompt, "source": "Промт: " + topic[:300],
-            "start": 0.0, "end": round(t, 2), "fps": 15, "scenes": scenes}
+            "start": 0.0, "end": round(t, 2), "fps": fps, "scenes": scenes}
 
 
 SAMPLE_RATE = 44100
@@ -754,6 +771,10 @@ def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
                  log=None, progress=None, stop_event=None, title=""):
     log = log or (lambda m: None)
     progress = progress or (lambda p: None)
+    try:
+        fps = max(8, min(60, int(fps or FPS_DEFAULT)))
+    except (TypeError, ValueError):
+        fps = FPS_DEFAULT
     os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
     job = os.path.join(wd, "scenario.json")
     with open(job, "w", encoding="utf-8") as f:
@@ -875,12 +896,17 @@ def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
 
 
 def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=True,
-               log=None, progress=None, stop_event=None):
+               log=None, progress=None, stop_event=None, fps=FPS_DEFAULT):
     """Полный цикл: промт/тема → ИИ-сценарий → озвучка/звук → 3D-рендер."""
     log = log or print
     progress = progress or (lambda p: None)
     progress(3)
-    data = topic_plan(prompt, seconds, chat, log=log)
+    try:
+        fps = max(8, min(60, int(fps or FPS_DEFAULT)))
+    except (TypeError, ValueError):
+        fps = FPS_DEFAULT
+    data = topic_plan(prompt, seconds, chat, log=log, fps=fps)
+    data["fps"] = fps
     stunt_reactions(data.get("scenes") or [])
     core.check_stop_event(stop_event)
     base = script_base or (os.path.splitext(os.path.abspath(out_base))[0] + "_script")
@@ -902,7 +928,7 @@ def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=
         save_script(base, data)
         progress(28)
         log("Рендер 3D-сцен в Blender…")
-        render_topic(data["scenes"], int(data.get("fps", 15)), wd, audio, cap,
+        render_topic(data["scenes"], int(data.get("fps", FPS_DEFAULT)), wd, audio, cap,
                      os.path.abspath(out_base), blender, ffmpeg,
                      log=log, progress=progress, stop_event=stop_event,
                      title=make_title(data.get("title")))
@@ -1197,7 +1223,9 @@ def main():
     p.add_argument("--topic", help="создать ИИ-ролик по промту/теме без исходного видео")
     p.add_argument("--seconds", type=float, default=20, help="длительность ИИ-ролика по теме, секунд")
     p.add_argument("--voice", default=list(core.VOICES)[0], help="голос озвучки для --topic")
+    p.add_argument("--fps", type=int, default=FPS_DEFAULT, help="частота кадров видео (8–60, по умолчанию 24)")
     a = p.parse_args()
+    fps = max(8, min(60, int(a.fps or FPS_DEFAULT)))
     if a.topic:
         base = os.path.splitext(os.path.abspath(a.out))[0]
         voice = core.VOICES.get(a.voice, a.voice)
@@ -1209,7 +1237,7 @@ def main():
         res = make_topic(a.topic, a.seconds, voice,
                          movie_chat(prov, log=print), os.path.abspath(a.out),
                          script_base=a.script_out or (base + "_script"),
-                         render=not a.script_only, log=print)
+                         render=not a.script_only, log=print, fps=fps)
         print("Готово:", res["output"] or res["txt"])
         return
     if not a.source:
@@ -1260,7 +1288,7 @@ def main():
             "style": plan.get("style") or "3D-мультфильм, выразительные персонажи",
             "voice": plan.get("voice") or "исходная речь",
             "source": source, "start": round(begin, 2), "end": round(finish, 2),
-            "fps": 15, "scenes": scenes}
+            "fps": fps, "scenes": scenes}
     jp, tp = save_script(script_base, data)
     print("Сценарий сохранён:", jp, "и", tp)
     if a.script_only:
@@ -1270,7 +1298,7 @@ def main():
     with tempfile.TemporaryDirectory() as wd:
         job = os.path.join(wd, "scenario.json")
         with open(job, "w", encoding="utf-8") as f:
-            json.dump({"fps": 15, "title": make_title(data.get("title"), data.get("source")),
+            json.dump({"fps": fps, "title": make_title(data.get("title"), data.get("source")),
                        "scenes": scenes}, f, ensure_ascii=False)
         cmd = [find_blender(), "-b", "--factory-startup", "--python-exit-code", "1",
                "-P", os.path.join(here, "scene3d.py"), "--", job, wd]
@@ -1279,7 +1307,7 @@ def main():
         for i, sc in enumerate(scenes):
             d = sc["duration"]
             fade = f"fade=in:d=0.3,fade=out:st={max(0, d - 0.3):.2f}:d=0.3,scale=1080:1920"
-            subprocess.run([ffmpeg, "-y", "-framerate", "15", "-i", f"s{i:03d}/%05d.png",
+            subprocess.run([ffmpeg, "-y", "-framerate", str(fps), "-i", f"s{i:03d}/%05d.png",
                             "-vf", fade, "-pix_fmt", "yuv420p", f"p{i}.mp4"], cwd=wd, check=True)
             parts.append(f"file 'p{i}.mp4'")
         with open(os.path.join(wd, "list.txt"), "w") as f:

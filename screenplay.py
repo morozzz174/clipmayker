@@ -38,4 +38,4 @@ def plan(prompt, normalize):
     caption = re.search(r"на экране:\s*«([^«»]+)»", prompt, re.I)
     title = caption.group(1) if caption else "Диалог"
     return {"title": title, "style": "диалог по сценарию", "voice": "по ролям", "prompt": prompt,
-            "source": "Готовый сценарий", "start": 0.0, "end": t, "fps": 15, "scenes": scenes}
+            "source": "Готовый сценарий", "start": 0.0, "end": t, "fps": 24, "scenes": scenes}

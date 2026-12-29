@@ -973,7 +973,7 @@ class AiMovieDialog(QDialog):
     def __init__(self, parent=None, default_voice=None):
         super().__init__(parent)
         self.setWindowTitle("🎬 Создать ИИ-ролик 3D")
-        self.resize(620, 520)
+        self.resize(620, 560)
         self._render = False
         lay = QVBoxLayout(self)
         info = QLabel("Вставьте готовый промт или опишите тему. ИИ придумает связную историю: "
@@ -1009,6 +1009,17 @@ class AiMovieDialog(QDialog):
         self._vname.setToolTip("Голос озвучки реплик: офлайн-голоса Windows (запасной — edge-tts)")
         row.addWidget(self._vname, 1)
         lay.addLayout(row)
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("Кадры:"))
+        self._fps = QComboBox()
+        for label, value in (("24 кадра/с — плавно", 24), ("30 кадров/с — максимально плавно", 30),
+                             ("15 кадров/с — быстрее рендер", 15)):
+            self._fps.addItem(label, value)
+        self._fps.setToolTip("Частота кадров итогового видео. 24 — оптимально по плавности и времени рендера; "
+                             "30 требует примерно на четверть больше времени; 15 быстрее, но заметны рывки.")
+        row2.addWidget(self._fps)
+        row2.addStretch(1)
+        lay.addLayout(row2)
         blender = make3d.find_blender(optional=True)
         if blender:
             bl_text = f"Blender найден: {os.path.dirname(blender)}"
@@ -1055,7 +1066,7 @@ class AiMovieDialog(QDialog):
 
     def values(self):
         return (self.prompt_edit.toPlainText().strip(), self._seconds.value(),
-                self._vname.currentText(), self._render)
+                self._vname.currentText(), self._render, int(self._fps.currentData() or 24))
 
 
 class LogDialog(QDialog):
@@ -2692,7 +2703,7 @@ class Main(QMainWindow):
         dlg = AiMovieDialog(self, self.vname.currentText())
         if dlg.exec() != QDialog.Accepted:
             return
-        prompt, seconds, voice_label, do_render = dlg.values()
+        prompt, seconds, voice_label, do_render, fps = dlg.values()
         if not prompt:
             return
         need_install = False
@@ -2750,7 +2761,7 @@ class Main(QMainWindow):
                 log("Blender установлен — продолжаю ИИ-ролик.")
             return make3d.make_topic(prompt, seconds, voice, chat, out_path, render=do_render,
                                      log=log, progress=lambda p: prog(int(base + p * span)),
-                                     stop_event=self._stop)
+                                     stop_event=self._stop, fps=fps)
 
         self.bg(work, self.movie_done)
 

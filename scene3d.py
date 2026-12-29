@@ -4,7 +4,10 @@ from mathutils import Matrix, Vector
 
 job, out = sys.argv[sys.argv.index("--") + 1:][:2]
 data = json.load(open(job, encoding="utf-8"))
-FPS = data.get("fps", 15)
+try:
+    FPS = max(8, min(60, int(data.get("fps") or 24)))
+except (TypeError, ValueError):
+    FPS = 24
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 FILES = {os.path.splitext(os.path.basename(p))[0]: p
          for ext in ("gltf", "glb") for p in glob.glob(os.path.join(ASSETS, "**", "*." + ext), recursive=True)}
@@ -12,17 +15,28 @@ ANIM = {"walk": "Walking_A", "talk": "Interact", "wave": "Cheer", "stand": "Idle
         "run": "Running_A", "jump": "Jump_Full_Short", "fall": "Death_A", "punch": "Unarmed_Melee_Attack_Punch_A",
         "pickup": "PickUp", "throw": "Throw", "scared": "Dodge_Backward", "lie": "Lie_Idle"}
 ONCE = ("jump", "fall", "punch", "pickup", "throw", "scared")  # играются один раз в середине сцены
+# дополнительные модели высокого качества (assets/extra, лицензии проверить перед публикацией):
+# приводят свои действия к каноническим именам ANIM, чтобы play() работал единообразно
+EXTRA_ACTION_MAP = {
+    "Soldier": {"Idle_Character": "Idle", "Walk_Character": "Walking_A", "Run_Character": "Running_A"},
+    "Xbot": {"idle_Armature": "Idle", "walk_Armature": "Walking_A", "run_Armature": "Running_A",
+             "agree_Armature": "Cheer", "headShake_Armature": "Interact"},
+}
+EXTRA_CHARS = tuple(m for m in EXTRA_ACTION_MAP if m in FILES)
 # --- разнообразие персонажей: модели по полу говорящего + вариативность ---
 # уникальная героиня hero (assets/hero.glb) — только если файл есть в assets
 FEMALE_MODELS = ("hero", "Rogue", "Mage") if "hero" in FILES else ("Rogue", "Mage")
-MALE_MODELS = ("Barbarian", "Knight", "Rogue_Hooded")
+MALE_MODELS = EXTRA_CHARS if EXTRA_CHARS else ("Barbarian", "Knight", "Rogue_Hooded")
+CORE_MODELS = tuple(m for m in (("hero",) if "hero" in FILES else ()) + EXTRA_CHARS if m in FILES)
+DEFAULT_MODELS = CORE_MODELS + tuple(m for m in ("Rogue", "Mage", "Barbarian", "Knight", "Rogue_Hooded")
+                                     if m in FILES)
 # talk/walk/run/sit: несколько анимаций, выбираются по номеру сцены и персонажа
 TALK_ANIMS = ("Interact", "Use_Item", "Spellcast_Raise")
 WALK_ANIMS = ("Walking_A", "Walking_B", "Walking_C")
 RUN_ANIMS = ("Running_A", "Running_B")
 SIT_ANIMS = ("Sit_Chair_Idle", "Sit_Floor_Idle")
-# hero (VRoid + Mixamo): только базовые клипы ANIM, без вариантов KayKit
-BASE_ANIM_MODELS = ("hero",)
+# hero (VRoid + Mixamo) и extra-модели: только базовые клипы ANIM, без вариантов KayKit
+BASE_ANIM_MODELS = ("hero",) + EXTRA_CHARS
 # hero ~1.57 м — чуть укрупняем, чтобы не терялась рядом с крупными KayKit (~2.1 м)
 MODEL_SCALE = {"hero": 1.2}
 # перекраска одежды (multiply-тон) — свежий вид в каждой сцене
@@ -52,9 +66,13 @@ def cast_models(sc, n):
         if g in ("male", "female"):
             pool = (MALE_MODELS if g == "male" else FEMALE_MODELS) if i == focus else \
                    (FEMALE_MODELS if g == "male" else MALE_MODELS)
+            if pool is FEMALE_MODELS and "hero" in FILES:
+                out.append("hero")
+            else:
+                out.append(pool[(n + (i if pool is MALE_MODELS else 0)) % len(pool)])
         else:
-            pool = FEMALE_MODELS + MALE_MODELS
-        out.append(pool[(n + i) % len(pool)])
+            pool = CORE_MODELS if len(CORE_MODELS) >= cnt else DEFAULT_MODELS
+            out.append(pool[(n + i) % len(pool)])
     return out
 
 
@@ -329,6 +347,12 @@ def character(name, scale=1.0, n=0, i=0):
     for tr in list(rig.animation_data.nla_tracks):
         rig.animation_data.nla_tracks.remove(tr)
     actions = [a for a in bpy.data.actions if a not in before]
+    amap = EXTRA_ACTION_MAP.get(name)
+    if amap:
+        for a in actions:
+            dst = amap.get(a.name)
+            if dst:
+                a.name = dst
     return root, rig, actions, objs
 
 
@@ -424,7 +448,12 @@ def tint(objs, rgb):
 
 
 def play(rig, actions, name, t, once=False, speed=1.0):
-    act = next(a for a in actions if a.name.startswith(name))
+    if not actions:
+        return
+    act = (next((a for a in actions if a.name == name), None) or
+           next((a for a in actions if a.name.startswith(name)), None) or
+           next((a for a in actions if a.name == "Idle" or a.name.lower().startswith("idle")), None) or
+           actions[0])
     ad = rig.animation_data
     if ad.action != act:
         ad.action = act
@@ -597,6 +626,11 @@ for _s in data["scenes"]:
         GENDERS.setdefault(1 if str(_s.get("focus")) == "1" else 0, _s["gender"])
 DIALOG = len(GENDERS) == 2
 ARMS = ("arm", "wrist", "hand", "head", "chest")
+CAMERAS = ("follow", "orbit", "dolly", "handheld", "static")
+CAMERA_OVERRIDE = os.environ.get("CLIPMAKER_CAMERA", "").strip().lower()
+DIALOG_MALE = (EXTRA_CHARS[0] if EXTRA_CHARS else
+               ("Rogue_Hooded" if "Rogue_Hooded" in FILES else "Barbarian"))
+SIT_CAPABLE = ("hero", "Rogue", "Mage", "Barbarian", "Knight", "Rogue_Hooded")
 
 
 def pose_of(rig, actions, name, t):
@@ -652,6 +686,7 @@ def dialog_frame(sc, n, chars, cam, pen, t, k, models):
     pen.location = (-.2, -.38 - min(fall, .4) * .7, max(.03, 1.0 - 1.2 * fall * fall))
     who = 1 - sp if react else sp
     side = -1 if who == 0 else 1
+    mode = CAMERA_OVERRIDE or str(sc.get("camera") or "follow").lower()
     if n == 0:  # общий план в начале
         pos, aim = Vector((.6 * (k - .5), -13.5 + k, 3.2)), Vector((0, 0, 1.4))
     elif models[who] == "hero":
@@ -666,8 +701,77 @@ def dialog_frame(sc, n, chars, cam, pen, t, k, models):
         near = 1.6 * k if (last or sc.get("shot") == "close") else .4 * k
         pos = Vector((-side * .15, -6.6 + near, 2.35))
         aim = Vector((side * 1.15, 0, 1.55))
+    if mode == "handheld" and n > 0:
+        pos = pos + Vector((.06 * math.sin(t * 3.8 + n), 0, .04 * math.sin(t * 4.6 + n * .7)))
     cam.location = pos
     cam.rotation_euler = (aim - pos).to_track_quat("-Z", "Y").to_euler()
+
+
+def char_anchor(ch):
+    """Точка на корпусе героя для камеры: грудь/спина рига или корень модели."""
+    root, rig = ch[1], ch[2]
+    if rig is not None and not isinstance(rig, dict):
+        pb = next((rig.pose.bones[b] for b in (
+            "J_Bip_C_Chest", "J_Bip_C_Spine", "chest", "spine", "mixamorig:Spine2",
+            "mixamorig:Spine1", "mixamorigSpine2", "mixamorigSpine1") if b in rig.pose.bones), None)
+        if pb is None:
+            pb = next((b for b in rig.pose.bones if any(
+                k in b.name.lower() for k in ("chest", "spine2", "spine1", "spine"))), None)
+        if pb is not None:
+            bpy.context.view_layer.update()
+            w = rig.matrix_world @ ((pb.head + pb.tail) * .5)
+            return Vector((w.x, w.y, max(.6, min(2.2, w.z))))
+    return Vector((root.location.x, root.location.y, 1.42))
+
+
+def camera_frame(sc, n, chars, sp, t, k, cam):
+    """Поставить камеру по режиму сцены; вернуть режим и точку взгляда."""
+    mode = CAMERA_OVERRIDE or str(sc.get("camera") or "follow").strip().lower()
+    if mode not in CAMERAS:
+        mode = "follow"
+    anchors = [char_anchor(c) for c in chars] or [Vector((0, 0, 1.4))]
+    speaker = anchors[min(sp, len(anchors) - 1)]
+    center = sum(anchors, Vector((0, 0, 0))) / len(anchors)
+    close = sc.get("shot") == "close"
+    one = len(chars) <= 1
+    wide = Vector((2.2 * (k - .5) * (-1) ** n, -13 + 2 * k, 3.2))
+    pos, aim = wide, Vector((0, 0, 1.5))
+    if mode == "static":
+        pass
+    elif mode == "orbit":
+        focus = speaker * .35 + center * .65
+        radius = 7.6 if close else 11.2
+        swing = (.42 if close else .5) * (1 if n % 2 == 0 else -1)
+        ang = -.22 + swing * (k - .5) * 2
+        pos = Vector((focus.x + math.sin(ang) * radius, focus.y - math.cos(ang) * radius,
+                      (1.9 if close else 2.7) + .25 * math.sin(ang * 2 + .4)))
+        aim = Vector((focus.x, focus.y, focus.z + .15 if close else 1.4))
+    elif mode == "dolly":
+        pos = wide + Vector((center.x * .5, 0, 0))
+        aim = Vector((center.x * .35, 0, 1.45))
+        if close:
+            b = 0.0 if k <= .45 else min((k - .45) / .12, 1)
+            b = b * b * (3 - 2 * b)
+            near = Vector((speaker.x * 1.2, -9.2 + 1.5 * k, 2.25))
+            goal = Vector((speaker.x, speaker.y, max(1.1, min(1.65, speaker.z))))
+            pos, aim = pos.lerp(near, b), aim.lerp(goal, b)
+    else:  # follow / handheld: плавно сопровождаем говорящего
+        focus = speaker if one else speaker * .55 + center * .45
+        radius_y = -6.9 if close else (-10.6 if one else -11.4)
+        height = 2.0 if close else 2.65
+        sway = .38 * math.sin((n + 1) * .8 + 1.6 * k * math.pi)
+        pos = Vector((focus.x * .95 + sway if one else center.x * .9 + sway * .6,
+                      radius_y + .9 * k,
+                      height + .12 * math.sin(2 * math.pi * k + n)))
+        aim = Vector((focus.x if close else center.x * .75 + focus.x * .25,
+                      focus.y, focus.z + .12 if close else 1.42))
+        if mode == "handheld":
+            pos += Vector((.07 * math.sin(t * 3.9 + n) + .025 * math.sin(t * 8.3),
+                           0, .05 * math.sin(t * 4.7 + n * .6)))
+            aim += Vector((.03 * math.sin(t * 3.1 + n), 0, .025 * math.sin(t * 5.3 + n)))
+    cam.location = pos
+    cam.rotation_euler = (aim - pos).to_track_quat("-Z", "Y").to_euler()
+    return mode, aim
 
 
 TOTAL = len(data["scenes"])
@@ -710,11 +814,31 @@ for n, sc in enumerate(data["scenes"]):
             except TypeError:
                 pass
         legacy = s.render.engine == "BLENDER_EEVEE"
-        default_h = 960 if legacy else 1280
+        default_h = 1280                    # 720×1280, как в showcase-ролике
         s.eevee.taa_render_samples = max(4, int(os.environ.get(
             "CLIPMAKER_EEVEE_SAMPLES", "8" if legacy else "8") or 8))
         if hasattr(s.eevee, "use_gtao"):
             s.eevee.use_gtao = True
+            s.eevee.gtao_distance = .35
+        if legacy:
+            # мягче и объёмнее, как в showcase: лёгкий bloom и мягкие тени
+            if hasattr(s.eevee, "use_bloom"):
+                s.eevee.use_bloom = os.environ.get("CLIPMAKER_3D_SAFE") != "1"
+                s.eevee.bloom_intensity = .03
+                s.eevee.bloom_threshold = .95
+            if hasattr(s.eevee, "use_soft_shadows"):
+                s.eevee.use_soft_shadows = True
+            for attr, value in (("shadow_cube_size", "512"), ("shadow_cascade_size", "1024"),
+                                ("use_shadow_high_bitdepth", True)):
+                if hasattr(s.eevee, attr):
+                    try:
+                        setattr(s.eevee, attr, value)
+                    except Exception:
+                        pass
+            if os.environ.get("CLIPMAKER_SSR") == "1" and hasattr(s.eevee, "use_ssr"):
+                s.eevee.use_ssr = True
+                s.eevee.use_ssr_halfres = True
+                s.eevee.ssr_quality = .5
         # Intel UHD: ужимаем GPU-пулы, иначе «Could not allocate shadow atlas» и падение
         if hasattr(s.eevee, "use_raytracing"):
             s.eevee.use_raytracing = False
@@ -725,9 +849,20 @@ for n, sc in enumerate(data["scenes"]):
         if os.environ.get("CLIPMAKER_3D_SAFE") == "1":
             if hasattr(s.eevee, "use_shadows"):
                 s.eevee.use_shadows = False
+            if hasattr(s.eevee, "use_bloom"):
+                s.eevee.use_bloom = False
             if hasattr(s.eevee, "shadow_pool_size"):
                 s.eevee.shadow_pool_size = "16"
-    s.view_settings.view_transform = "Standard"
+    look = os.environ.get("CLIPMAKER_LOOK", "").strip().lower()
+    if look == "standard":
+        s.view_settings.view_transform = "Standard"
+    else:
+        try:
+            s.view_settings.view_transform = "Filmic"
+            s.view_settings.look = "Medium High Contrast"
+            s.view_settings.exposure = .1
+        except Exception:
+            s.view_settings.view_transform = "Standard"
     try:
         h = int(os.environ.get("CLIPMAKER_RENDER_HEIGHT", "") or default_h)
     except ValueError:
@@ -745,13 +880,18 @@ for n, sc in enumerate(data["scenes"]):
     bg.inputs[1].default_value = .65 if sc["location"] == "spaceport" else (.8 if outside else .5)
     sun((math.radians(50), 0, math.radians(30)), 2.6, (1, .93, .82))
     sun((math.radians(70), 0, math.radians(-60)), .8, (.7, .8, 1))
-    seated = DIALOG and sc["location"] in ("office", "room") and len(sc["characters"]) > 1
     models = cast_models(sc, n)
     if DIALOG:  # одни и те же герои во всех сценах
         fem = "hero" if "hero" in FILES else "Rogue"
-        models = [fem if GENDERS[i] == "female" else "Rogue_Hooded" for i in (0, 1)]
+        models = [fem if GENDERS[i] == "female" else DIALOG_MALE for i in (0, 1)]
         if models[0] == models[1]:
-            models[1] = "Barbarian"
+            alt = next((m for m in tuple(EXTRA_CHARS[1:]) + ("Knight", "Barbarian", "Rogue_Hooded")
+                        if m in FILES and m != models[0]), None)
+            if alt:
+                models[1] = alt
+    # за столом сидят только модели с клипом Sit_Chair_Idle; extra-герои стоят
+    seated = (DIALOG and sc["location"] in ("office", "room") and len(sc["characters"]) > 1
+              and all(m in SIT_CAPABLE for m in models))
     chars = [(c,) + character(models[i], MODEL_SCALE.get(models[i], 1.0), n, i)
              for i, c in enumerate(sc["characters"][:2])]
     for i, (c, root, rig, actions, objs) in enumerate(chars):
@@ -832,35 +972,20 @@ for n, sc in enumerate(data["scenes"]):
                 snaps.append((rig, snap_pose(rig)))
         for rig, snap in snaps:              # каждый герой рендерится на своём кадре
             freeze_pose(rig, snap)
-        # камера: wide едет с боку, close плавно наезжает на говорящего (без рывка)
-        wide = Vector((2.2 * (k - .5) * (-1) ** n, -13 + 2 * k, 3.2))
-        target = Vector((0, 0, 1.5))
-        if sc.get("shot") == "close" and chars:
-            b = 0.0 if k <= .45 else min((k - .45) / .12, 1)
-            b = b * b * (3 - 2 * b)           # сглаживание (smoothstep)
-            near = Vector((chars[sp][1].location.x * 1.3, -9.5 + 1.5 * k, 2.3))
-            aim = Vector((chars[sp][1].location.x, 0, 1.45))
-            cam.location = wide.lerp(near, b)
-            target = target.lerp(aim, b)
-        else:
-            cam.location = wide
+        mode, target = camera_frame(sc, n, chars, sp, t, k, cam)
         hero = chars[sp][0].get("action")
         since = t - sc["duration"] * .35
-        if hero in ONCE and since > 0:  # резкий наезд на трюк
+        if hero in ONCE and since > 0 and mode != "static":  # наезд на трюк
             z = min(since / .25, 1)
             gx, gy = chars[sp][1].location.x, 0.0
             rig_sp = chars[sp][2]
-            if not isinstance(rig_sp, dict):   # камера следит за корпусом (трюки уводят героя)
-                pb = next((rig_sp.pose.bones[b] for b in ("J_Bip_C_Chest", "J_Bip_C_Spine", "chest", "spine")
-                           if b in rig_sp.pose.bones), None)
-                if pb is not None:
-                    bpy.context.view_layer.update()
-                    w = rig_sp.matrix_world @ ((pb.head + pb.tail) * .5)
-                    gx, gy = w.x, w.y
+            if not isinstance(rig_sp, dict):
+                anchor = char_anchor(chars[sp])
+                gx, gy = anchor.x, anchor.y
             goal = Vector((gx, gy * .4, .7 if hero == "fall" else 1.6))
             target = target.lerp(goal, z)
             cam.location = cam.location.lerp(Vector((gx * 1.15, -6.5, 2.6)), z)
-        cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
+            cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
         if title:                             # заголовок: выпрыгивает за 0.5 с и слегка покачивается
             p = min(t / .5, 1)
             e = p * p * (3 - 2 * p)           # smoothstep
