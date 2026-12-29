@@ -418,3 +418,48 @@ scene3d.py/app.py`, `scripts\check.ps1` (9 провайдеров, код 0),
 - [x] **Документация:** раздел делегирования задач Aider через LiteLLM-роутер
   в `AGENTS.md`, описание галереи и 10 локаций в `README.md`, версия 1.5.6 в
   `VERSION`, `app.py` и README.
+
+### 13. Камеры, 24 FPS, extra-герои и глубина резкости — СДЕЛАНО (версия 1.5.7)
+
+- [x] **Режимы камеры:** `follow` (плавно ведёт говорящего; для двоих подбирает
+  дистанцию по ширине кадра и подъезжает по мере сближения), `orbit` (облёт
+  группы), `dolly` (наезд; `close` плавно подъезжает плотнее к концу сцены),
+  `handheld` (лёгкое покачивание) и `static`. Камера следит за корпусом
+  (`char_anchor` по chest/spine или корню модели), для трюков сохраняется
+  наезд, кроме `static`. `make3d.py`: `CAMERAS`, `CAMERA_CYCLE`, поле `camera`
+  в `normalize`/`direct`/`topic_direct`, подсказки в промтах; переопределение
+  `CLIPMAKER_CAMERA`.
+- [x] **FPS 24 по умолчанию:** `FPS_DEFAULT = 24`, диапазон 8–60; анимации идут
+  в таймбазе 24 fps, выходной FPS задаёт число кадров; в окне ИИ-ролика выбор
+  15/24/30, CLI `--fps`, проброс в `topic_plan`/`make_topic`/`render_topic`;
+  `screenplay.py` пишет 24 fps.
+- [x] **Extra-герои (`assets/extra`, локально, не в git):** `Soldier.glb` и
+  `Xbot.glb` (Mixamo) с `EXTRA_ACTION_MAP` (Soldier: Idle/Walk/Run; Xbot:
+  Idle/Walk/Run + Cheer/Interact), `play()` с fallback exact → prefix → Idle →
+  первый клип; `Soldier` доворачивается через `MODEL_YAW`; при наличии extra
+  мужские роли получают их, иначе KayKit; `SIT_CAPABLE` оставляет сидячий
+  диалог только моделям с `Sit_Chair_Idle`; без extra всё работает по-старому.
+- [x] **Вид EEVEE:** по умолчанию 720×1280, Filmic / Medium High Contrast,
+  экспозиция 0.1, bloom 0.03, GTAO 0.35, мягкие тени; `CLIPMAKER_LOOK=standard`,
+  `CLIPMAKER_SSR=1`, `CLIPMAKER_3D_SAFE=1` (отключает тени/bloom/DOF). Для
+  `close`-планов включена глубина резкости (f/2.0,
+  автофокус по цели камеры; `CLIPMAKER_DOF=0` выключает, `=1` включает для
+  всех планов).
+- [x] **Проверки:** `py_compile scene3d.py make3d.py editor.py screenplay.py`;
+  `scripts\check.ps1 -WithUi` (9 API-провайдеров, 10 UI-провайдеров, галерея OK);
+  Blender smoke 4 сцен по 6 кадров (24 fps: follow/orbit/handheld/dolly, 720×1280,
+  EEVEE Legacy, exit 0); смешанный диалог `hero` + `Soldier` при 30 fps (2 сцены
+  по 8 кадров, exit 0); тест DOF на 2 `close`-сценах (12 кадров: 91 с с DOF
+  против 69 с без DOF на Pentium N3710) и кадр f/2.0 — фон размывается, герой
+  резкий. Кадры: `%TEMP%\opencode\cm_cam_smoke3`,
+  `cm_dialog_smoke\out`, `cm_dof_smoke\out_*`.
+- [x] **Лицензии:** `Soldier.glb`/`Xbot.glb`/`Michelle.glb` — Mixamo
+  (подтверждено примерами three.js и PR); `readyplayer.me.glb` — copyright
+  Ready Player Me (условия не подтверждены); `kira.glb`/`facecap.glb` не
+  импортируются в Blender 3.6 (`EXT_texture_webp`, `EXT_meshopt_compression`).
+  Mixamo FAQ (архивная копия Adobe, 2021) разрешает royalty-free использование
+  персонажей и анимаций в проектах, но не даёт явного права на редистрибуцию
+  самих GLB; поэтому extra-файлы в git не добавлены.
+- [x] **Документация и версия:** README, ROADMAP, `assets/README.md`, `VERSION`
+  и `APP_VERSION` = 1.5.7. Коммиты: `5b0ba02` (камера/FPS/extra), `6392a8c`
+  (ориентация и кадрирование); DOF и документация — отдельным коммитом.

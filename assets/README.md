@@ -11,6 +11,12 @@
   (`Characters/gltf`).
 - `city/` — KayKit City Builder Bits (улица, парк, склад): только `Assets/gltf`.
 - `furniture/` — KayKit Furniture Bits (комната, офис): только `Assets/gltf`.
+- `extra/` — **необязательная локальная** папка (в git не входит): можно
+  положить Mixamo-героев `Soldier.glb` и `Xbot.glb`; `scene3d.py` подхватит их
+  автоматически и будет использовать для мужских ролей вместо KayKit. Mixamo
+  FAQ разрешает royalty-free использование моделей и анимаций в проектах, но не
+  даёт явного права распространять сами GLB-файлы, поэтому в репозиторий они
+  не добавлены.
 
 FBX/OBJ/Unity-дубли и картинки-превью KayKit (около 115 МБ) в git не входят и
 `scene3d.py` не нужны. Оригинальные паки KayKit — Kay Lousberg,

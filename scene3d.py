@@ -707,6 +707,7 @@ def dialog_frame(sc, n, chars, cam, pen, t, k, models):
         pos = pos + Vector((.06 * math.sin(t * 3.8 + n), 0, .04 * math.sin(t * 4.6 + n * .7)))
     cam.location = pos
     cam.rotation_euler = (aim - pos).to_track_quat("-Z", "Y").to_euler()
+    return aim
 
 
 def char_anchor(ch):
@@ -928,13 +929,25 @@ for n, sc in enumerate(data["scenes"]):
     cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
     s.collection.objects.link(cam)
     s.camera, cam.data.lens = cam, 55
+    # мягкое размытие фона на крупных планах; CLIPMAKER_DOF=0/1 принудительно выключает/включает
+    dof_env = os.environ.get("CLIPMAKER_DOF", "").strip().lower()
+    dof = (sc.get("shot") == "close") if dof_env not in ("0", "1") else (dof_env == "1")
+    if dof and os.environ.get("CLIPMAKER_3D_SAFE") != "1":
+        cam.data.dof.use_dof = True
+        cam.data.dof.aperture_fstop = 2.0 if sc.get("shot") == "close" else 4.0
+        try:
+            cam.data.dof.aperture_blades = 6
+        except Exception:
+            pass
     frames = max(1, round(sc["duration"] * FPS))
     print("SCENE_BEGIN", n + 1, TOTAL, frames, sc.get("location", ""), sc.get("shot", ""), flush=True)
     sp = 1 if str(sc.get("focus")) == "1" and len(chars) > 1 else 0
     for f in range(frames):
         t, k = f / FPS, f / frames
         if seated and all(c[2] is not None and not isinstance(c[2], dict) for c in chars):
-            dialog_frame(sc, n, chars, cam, pen, t, k, models)
+            target = dialog_frame(sc, n, chars, cam, pen, t, k, models)
+            if cam.data.dof.use_dof:
+                cam.data.dof.focus_distance = max(.5, (target - cam.location).length)
             if title:
                 e = min(t / .5, 1)
                 title.scale = tuple(v * e * .8 for v in t_scale)
@@ -998,6 +1011,8 @@ for n, sc in enumerate(data["scenes"]):
             target = target.lerp(goal, z)
             cam.location = cam.location.lerp(Vector((gx * 1.15, -6.5, 2.6)), z)
             cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
+        if cam.data.dof.use_dof:
+            cam.data.dof.focus_distance = max(.5, (target - cam.location).length)
         if title:                             # заголовок: выпрыгивает за 0.5 с и слегка покачивается
             p = min(t / .5, 1)
             e = p * p * (3 - 2 * p)           # smoothstep
