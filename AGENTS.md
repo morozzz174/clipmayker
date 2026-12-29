@@ -47,6 +47,50 @@ Whisper-субтитры, озвучка edge-tts, ИИ-подбор момен�
 - Не делай `git reset --hard`, `git clean`, `git checkout -- .`, не удаляй неотслеживаемые файлы.
 - Не коммить и не пушь изменения без явной просьбы пользователя.
 
+## Делегирование задач Aider через API (экономия токенов)
+
+Самодостаточную задачу на 1–2 файла (много чтения/правок) можно поручить локальному Aider через LiteLLM-роутер. Aider сам читает код и обращается к API-провайдерам, а в основную сессию возвращаются только команда запуска, хвост лога и краткий итог. Aider может выполнять shell-команды, поэтому давай ему узкую задачу, явные файлы и запрет команд/коммитов.
+
+1. Проверь роутер `127.0.0.1:4000`; если порт закрыт — запусти скрыто и подожди до 180 с:
+   ```powershell
+   function Test-AiderRouter {
+       $c = New-Object System.Net.Sockets.TcpClient
+       try {
+           $ar = $c.BeginConnect('127.0.0.1', 4000, $null, $null)
+           return ($ar.AsyncWaitHandle.WaitOne(300, $false) -and $c.Connected)
+       } catch { return $false } finally { $c.Close() }
+   }
+   if (-not (Test-AiderRouter)) {
+       $router = Join-Path $env:USERPROFILE 'llm-router'
+       $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
+           '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $router 'start-router.ps1')
+       ) -RedirectStandardOutput (Join-Path $router 'router.out.log') -RedirectStandardError (Join-Path $router 'router.err.log')
+       $deadline = (Get-Date).AddSeconds(180)
+       while ((Get-Date) -lt $deadline -and -not (Test-AiderRouter) -and -not $p.HasExited) {
+           Start-Sleep -Milliseconds 1000
+       }
+       if (-not (Test-AiderRouter)) { throw "LiteLLM router не готов; смотрите $router\router.err.log" }
+   }
+   ```
+2. Создай временный промт вне репозитория (например `%TEMP%\aider_task.md`): цель, конкретные файлы, требования и критерии проверки, запрет менять другие файлы, выполнять shell-команды, коммитить и выводить секреты.
+3. Запусти Aider неинтерактивно из корня проекта, вывод перенаправь в лог (не выводи весь лог в сессию):
+   ```powershell
+   $router = Join-Path $env:USERPROFILE 'llm-router'
+   $prompt = Join-Path $env:TEMP 'aider_task.md'
+   $log = Join-Path $env:TEMP 'aider_task.log'
+   & (Join-Path $router 'start-aider.ps1') -Workspace 'C:\clipmayker' -AiderArgs @(
+       '--file', 'editor.py',
+       '--message-file', $prompt,
+       '--no-auto-lint', '--no-auto-test', '--no-restore-chat-history'
+   ) *> $log
+   "exit=$LASTEXITCODE"
+   Get-Content -LiteralPath $log -Tail 25
+   git diff --stat
+   ```
+   Если Aider ждёт подтверждения правки и не применяет её без `--yes-always`, добавь этот флаг только вместе с явным запретом shell-команд в промте и проверь diff вручную. Для machine-режима и незнакомых задач `--yes-always` не использовать.
+4. Проверь `git diff`, запусти `scripts\check.ps1` (и точечный тест для UI), при необходимости исправь результат сам. Если роутер/API недоступны или Aider не справился — сделай задачу напрямую.
+5. Не коммить и не пушь изменения Aider без явной просьбы пользователя. В `.env`, ключи и `files (1)/` Aider не показывать.
+
 ## Рабочий процесс
 
 1. Сначала прочитай нужные файлы и пойми текущую реализацию.

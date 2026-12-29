@@ -223,8 +223,10 @@ def plane(loc, size, rgb, upright=False, yaw=0.0):
 
 
 def location(name):
-    outside = name in ("park", "street")
-    plane((0, 8, 0), (40, 40), {"park": (.16, .42, .08), "street": (.09, .09, .11)}.get(name, (.32, .17, .08)))
+    outside = name in ("park", "street", "beach", "forest", "spaceport")
+    plane((0, 8, 0), (40, 40), {"park": (.16, .42, .08), "street": (.09, .09, .11),
+                                "beach": (.74, .66, .43), "forest": (.11, .26, .09),
+                                "spaceport": (.12, .12, .14)}.get(name, (.32, .17, .08)))
     if not outside:
         # помещение: задняя + боковые стены и дверь, иначе фон читается как небо
         wall = {"room": (.62, .42, .26), "office": (.3, .45, .55)}.get(name, (.28, .3, .34))
@@ -238,17 +240,39 @@ def location(name):
         load("car_taxi", (-2.2, 4, 0), 3, math.pi / 2)
         load("streetlight", (2.4, 2.5, 0), 3)
         load("firehydrant", (1.8, 1.2, 0), 3)
+    elif name == "beach":
+        for x, y in ((-3.4, 4.5), (-1.2, 6.0), (2.1, 5.1), (3.4, 7.0)):
+            load("bush", (x, y, 0), 7.5)
+        load("bench", (-1.8, 2.8, 0), 3.2, .3)
+        load("streetlight", (2.9, 3.6, 0), 3.7)
+        load("car_taxi", (0.2, 8.4, 0), 2.3, 0)
+    elif name == "forest":
+        for x, y in ((-4.0, 3.2), (-2.4, 6.3), (-.8, 8.8), (1.2, 10.4), (3.1, 6.9), (4.3, 11.5)):
+            load("bush", (x, y, 0), 9)
+        for x in (-2.8, .2, 2.5):
+            load("streetlight", (x, 12.2, 0), 2.2)
+    elif name == "spaceport":
+        for x in (-3.6, -1.2, 1.2, 3.6):
+            load("box_A", (x, 3.4, 0), 4.2)
+            load("box_B", (x, 4.3, .75), 4.0)
+        load("dumpster", (0, 8.2, 0), 3.1)
+        load("streetlight", (-3.3, 2.4, 0), 4.4)
+        load("streetlight", (3.3, 2.4, 0), 4.4)
     elif name == "park":
         for x, y in ((-2.6, 3), (2.8, 5), (-4, 9), (1, 10), (4.5, 11), (-1.5, 13)):
             load("bush", (x, y, 0), 9)
         load("bench", (1.8, 2.4, 0), 3.5)
         load("streetlight", (-2.8, 6, 0), 4)
-    elif name in ("room", "office"):
+    elif name in ("room", "office", "lab"):
         load("couch_pillows" if name == "room" else "table_medium_long", (0, 3, 0), 1.2)
         load("cabinet_medium_decorated", (-2.6, 3.6, 0), 1.2)
         load("shelf_B_large_decorated", (2.2, 4.2, 2.6), 1.2)
         load("pictureframe_large_A", (-.6, 4.4, 3.2), 1.3)
         load("cactus_medium_A", (2.7, 2.6, 0), 1.3)
+        if name == "lab":
+            for x in (-1.4, 0, 1.4):
+                load("box_B", (x, 2.4, .78), 2.6)
+            load("streetlight", (0, 1.8, 0), 2.0)
     else:  # склад и цех
         for x in (-2.8, -1.2, 1.2, 2.8):
             for i in range(2 if abs(x) < 2 else 3):
@@ -715,8 +739,10 @@ for n, sc in enumerate(data["scenes"]):
     bg = s.world.node_tree.nodes["Background"]
     outside = location(sc["location"])
     # на улице — голубое небо, в помещении — тёмный фон, чтобы стены читались как интерьер
-    bg.inputs[0].default_value = (.32, .6, .9, 1) if outside else (.1, .11, .13, 1)
-    bg.inputs[1].default_value = .8 if outside else .5
+    bg.inputs[0].default_value = {"beach": (.55, .74, .9, 1), "forest": (.2, .32, .22, 1),
+                                  "spaceport": (.06, .07, .09, 1)}.get(
+                                      sc["location"], (.32, .6, .9, 1) if outside else (.1, .11, .13, 1))
+    bg.inputs[1].default_value = .65 if sc["location"] == "spaceport" else (.8 if outside else .5)
     sun((math.radians(50), 0, math.radians(30)), 2.6, (1, .93, .82))
     sun((math.radians(70), 0, math.radians(-60)), .8, (.7, .8, 1))
     seated = DIALOG and sc["location"] in ("office", "room") and len(sc["characters"]) > 1

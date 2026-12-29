@@ -81,7 +81,10 @@ if ($WithUi) {
     $env:QT_QPA_PLATFORM = 'offscreen'
     $uiCode = @'
 import os
+import shutil
 import sys
+import tempfile
+import time
 sys.path.insert(0, r".")
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtWidgets import QApplication
@@ -96,9 +99,44 @@ for provider in ("API (Cloudflare)", "API (SambaNova)", "API (OxionAI)"):
     app.processEvents()
     assert window.model.text().strip(), provider
     assert window.api_key.placeholderText().strip(), provider
+assert hasattr(window, "b_movies"), "gallery button missing"
+assert window.b_movies in window.btns, "gallery button not in busy list"
 window.close()
+
+tmp = tempfile.mkdtemp(prefix="clipmaker_gallery_")
+orig_dir = editor.AI_MOVIES_DIR
+orig_load = editor.AiMoviesDialog._load_current
+try:
+    editor.AI_MOVIES_DIR = tmp
+    editor.AiMoviesDialog._load_current = lambda self: None
+    dlg = editor.AiMoviesDialog(None)
+    assert dlg.lst.count() == 0, "expected empty gallery"
+    assert not dlg.b_play.isEnabled(), "play should be disabled on empty gallery"
+    assert "пока нет" in dlg.meta.text().lower(), dlg.meta.text()
+    old = os.path.join(tmp, "old.mp4")
+    new = os.path.join(tmp, "new.MP4")
+    junk = os.path.join(tmp, "junk.txt")
+    zero = os.path.join(tmp, "zero.mp4")
+    for path, data in ((old, b"old"), (new, b"new"), (junk, b"junk"), (zero, b"")):
+        with open(path, "wb") as f:
+            f.write(data)
+    now = time.time()
+    os.utime(old, (now - 500, now - 500))
+    os.utime(new, (now, now))
+    dlg._refresh()
+    paths = [dlg.lst.item(i).data(editor.Qt.UserRole) for i in range(dlg.lst.count())]
+    assert paths == [new, old], paths
+    assert dlg.lst.currentRow() == 0, dlg.lst.currentRow()
+    dlg.lst.setCurrentRow(1)
+    dlg._refresh()
+    assert dlg.lst.currentRow() == 1, "refresh should keep current video"
+    dlg.accept()
+finally:
+    editor.AI_MOVIES_DIR = orig_dir
+    editor.AiMoviesDialog._load_current = orig_load
+    shutil.rmtree(tmp, ignore_errors=True)
 app.quit()
-print("ui smoke OK: %d providers" % len(names))
+print("ui smoke OK: %d providers, gallery OK" % len(names))
 '@
     $uiCode | & $python -
     if ($LASTEXITCODE -ne 0) {

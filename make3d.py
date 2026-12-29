@@ -8,7 +8,10 @@ import vision
 
 LOCS = {"park": "парк лес природ дач отдых", "street": "улиц город дом машин дорог",
         "warehouse": "склад товар поставк груз",
-        "workshop": "труб металл завод цех", "office": "офис договор отчет отчёт клиент работ"}
+        "workshop": "труб металл завод цех", "office": "офис договор отчет отчёт клиент работ",
+        "beach": "пляж море океан песок прибой волна", "forest": "лес чаща тропа дерев",
+        "lab": "лаборатор исследован колб реактор робот наук",
+        "spaceport": "космодром ангар ракета шаттл космос"}
 ACTS = ("walk", "talk", "wave", "stand", "sit", "run", "jump", "fall",
         "punch", "pickup", "throw", "scared", "lie")
 # максимум сцен в ИИ-ролике по промту: при 60 с хватает на все 13 движений hero и смену локаций
@@ -22,6 +25,8 @@ AMBIENT = {
     "park": "птицы, ветер в листве", "street": "гул машин, шаги прохожих",
     "room": "тишина комнаты, тиканье часов", "warehouse": "гул склада, эхо",
     "workshop": "гудение станков, звон металла", "office": "шум офиса, клавиатура",
+    "beach": "прибой, крики чаек, ветер", "forest": "шорох листвы, птицы, треск веток",
+    "lab": "жужжание приборов, тихие сигналы", "spaceport": "гул турбин, дальние объявления",
 }
 SFX_ACTION = {
     "walk": "шаги", "run": "быстрый топот", "talk": "бормотание",
@@ -45,6 +50,8 @@ MUSIC = {
     "park": "лёгкая, добрая", "street": "ритмичная, городская",
     "room": "спокойная, бытовая", "warehouse": "напряжённая, тревожная",
     "workshop": "деловая, энергичная", "office": "нейтральная, офисная",
+    "beach": "воздушная, тёплая", "forest": "таинственная, приключенческая",
+    "lab": "технологичная, пульсирующая", "spaceport": "эпичная, космическая",
 }
 
 
@@ -150,7 +157,7 @@ def direct(texts, chat):
         f'Для КАЖДОЙ из {len(texts)} пронумерованных фраз придумай одну сцену по смыслу — '
         'так, будто это связный мультфильм. Верни ТОЛЬКО JSON без пояснений:\n'
         '{"title":"название ролика","style":"краткое описание визуального стиля",'
-        '"scenes":[{"location":"park|street|room|warehouse|workshop|office",'
+        '"scenes":[{"location":"park|street|room|warehouse|workshop|office|beach|forest|lab|spaceport",'
         '"shot":"wide|close","focus":0,'
         '"characters":[{"action":"walk|talk|wave|stand|sit|run|jump|fall|punch|pickup|throw|scared|lie",'
         '"emotion":"neutral|happy|sad|surprised|angry|scared|determined"}],'
@@ -239,7 +246,7 @@ def topic_direct(prompt, seconds, chat):
         '{"title":"название ролика","style":"краткое описание визуального стиля",'
         '"voice":"голос рассказчика или персонажа",'
         '"scenes":[{"duration":5,"speech":"реплика или закадровый текст сцены, 1-2 коротких предложения по-русски",'
-        '"location":"park|street|room|warehouse|workshop|office",'
+        '"location":"park|street|room|warehouse|workshop|office|beach|forest|lab|spaceport",'
         '"shot":"wide|close","focus":0,"gender":"female|male",'
         ' (focus — кто произносит реплику: 0 женщина, 1 мужчина; чередуй в диалоге; '
         'gender — пол говорящего: female — девушка, male — мужчина) '

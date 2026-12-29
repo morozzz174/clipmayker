@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDou
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox,
-                               QTabWidget, QVBoxLayout, QWidget)
+                               QStyle, QTabWidget, QVBoxLayout, QWidget)
 
 import app as core
 import make3d
@@ -38,6 +38,7 @@ CAP_PREVIEW_MARGIN = 0.026
 SUB_PREVIEW_RATIO = 0.055
 SUB_PREVIEW_MARGIN = 0.045
 SUB_FONT_SIZE = 16
+AI_MOVIES_DIR = os.path.join(core.DATA_DIR, "ai_movies")
 
 
 def cap_style(font="Arial", color="&H00FFFFFF"):
@@ -670,6 +671,279 @@ class Preview(QDialog):
         self.finished.connect(lambda *_: self.p.stop())
 
 
+class AiMoviesDialog(QDialog):
+    """Галерея готовых ИИ-роликов: просмотр, переключение, повтор, папка."""
+
+    def __init__(self, parent=None, select_path=None):
+        super().__init__(parent)
+        self.setWindowTitle("🎞 Готовые ИИ-ролики")
+        scr = QApplication.primaryScreen()
+        if scr is not None:
+            g = scr.availableGeometry()
+            self.resize(min(1040, max(720, int(g.width() * .84))),
+                        min(700, max(540, int(g.height() * .86))))
+        else:
+            self.resize(1000, 680)
+        self.setMinimumSize(660, 500)
+        self._select_path = select_path
+        self._slider_dragging = False
+
+        lay = QVBoxLayout(self)
+        info = QLabel("Недавние ИИ-ролики из папки ClipMaker\\ai_movies (новые сверху). "
+                      "Кликните по ролику, чтобы посмотреть.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
+                           "border-radius:6px; padding:6px;")
+        lay.addWidget(info)
+
+        mid = QHBoxLayout()
+        self.lst = QListWidget()
+        self.lst.setIconSize(QSize(32, 32))
+        self.lst.currentRowChanged.connect(self._on_select)
+        mid.addWidget(self.lst, 2)
+
+        right = QVBoxLayout()
+        self.vw = QVideoWidget()
+        self.vw.setMinimumSize(260, 360)
+        right.addWidget(self.vw, 1)
+        self.meta = QLabel("")
+        self.meta.setWordWrap(True)
+        self.meta.setStyleSheet("color:#aeb6c2; font-size:11px;")
+        right.addWidget(self.meta)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.sliderPressed.connect(self._slider_pressed)
+        self.slider.sliderReleased.connect(self._slider_released)
+        self.slider.sliderMoved.connect(self._slider_moved)
+        right.addWidget(self.slider)
+        self.time_lbl = QLabel("0:00 / 0:00")
+        self.time_lbl.setStyleSheet("color:#aeb6c2; font-size:11px;")
+        right.addWidget(self.time_lbl)
+        ctrl = QHBoxLayout()
+        self.b_play = QPushButton("▶ Смотреть")
+        self.b_play.clicked.connect(self._toggle_play)
+        self.b_prev = QPushButton("⏮ Предыдущий")
+        self.b_prev.clicked.connect(self._prev)
+        self.b_next = QPushButton("Следующий ⏭")
+        self.b_next.clicked.connect(self._next)
+        self.chk_loop = QCheckBox("Повтор")
+        self.chk_loop.setToolTip("Повторять выбранный ролик")
+        self.vol = QSlider(Qt.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(100)
+        self.vol.setToolTip("Громкость")
+        self.vol.valueChanged.connect(self._set_vol)
+        ctrl.addWidget(self.b_play)
+        ctrl.addWidget(self.b_prev)
+        ctrl.addWidget(self.b_next)
+        ctrl.addWidget(self.chk_loop)
+        ctrl.addWidget(QLabel("🔊"))
+        ctrl.addWidget(self.vol, 1)
+        right.addLayout(ctrl)
+        mid.addLayout(right, 3)
+        lay.addLayout(mid, 1)
+
+        bot = QHBoxLayout()
+        b_open = QPushButton("📂 Открыть папку")
+        b_open.clicked.connect(self._open_folder)
+        b_refresh = QPushButton("🔄 Обновить")
+        b_refresh.clicked.connect(lambda: self._refresh())
+        b_close = QPushButton("Закрыть")
+        b_close.clicked.connect(self.accept)
+        bot.addWidget(b_open)
+        bot.addWidget(b_refresh)
+        bot.addStretch(1)
+        bot.addWidget(b_close)
+        lay.addLayout(bot)
+
+        self.p = QMediaPlayer(self)
+        self.ao = QAudioOutput(self)
+        self.p.setAudioOutput(self.ao)
+        self.p.setVideoOutput(self.vw)
+        self.p.positionChanged.connect(self._on_pos)
+        self.p.durationChanged.connect(self._on_dur)
+        self.p.errorOccurred.connect(self._on_err)
+        self.p.mediaStatusChanged.connect(self._on_status)
+
+        self._refresh()
+        self.finished.connect(self._cleanup)
+
+    def _cleanup(self, *_):
+        self.p.stop()
+        self.p.setSource(QUrl())
+        self.p.setVideoOutput(None)
+
+    def closeEvent(self, ev):
+        self._cleanup()
+        super().closeEvent(ev)
+
+    def _scan(self):
+        items = []
+        try:
+            os.makedirs(AI_MOVIES_DIR, exist_ok=True)
+            for f in os.listdir(AI_MOVIES_DIR):
+                p = os.path.join(AI_MOVIES_DIR, f)
+                if not os.path.isfile(p):
+                    continue
+                if os.path.splitext(f)[1].lower() not in core.VIDEO_EXT:
+                    continue
+                try:
+                    sz = os.path.getsize(p)
+                except OSError:
+                    continue
+                if sz <= 0:
+                    continue
+                items.append((os.path.getmtime(p), sz, p))
+        except OSError:
+            pass
+        items.sort(key=lambda x: x[0], reverse=True)
+        return items
+
+    def _refresh(self, keep_path=None):
+        items = self._scan()
+        current = None
+        row = self.lst.currentRow()
+        if 0 <= row < self.lst.count():
+            current = self.lst.item(row).data(Qt.UserRole)
+        target = keep_path or current or self._select_path
+        icon = self.style().standardIcon(QStyle.SP_MediaPlay)
+        self.lst.blockSignals(True)
+        self.lst.clear()
+        for mt, sz, p in items:
+            dt = time.strftime("%d.%m.%Y %H:%M", time.localtime(mt))
+            it = QListWidgetItem(f"{dt}  {core.fmt_size(sz)}  {os.path.basename(p)}")
+            it.setData(Qt.UserRole, p)
+            it.setToolTip(p)
+            it.setIcon(icon)
+            self.lst.addItem(it)
+        row = 0
+        if items and target:
+            for i in range(self.lst.count()):
+                if self.lst.item(i).data(Qt.UserRole) == target:
+                    row = i
+                    break
+        if items:
+            self.lst.setCurrentRow(row)
+        self.lst.blockSignals(False)
+        if not items:
+            self.meta.setText("Готовых ИИ-роликов пока нет.\n"
+                              "Нажмите «🎬 Создать ИИ-ролик 3D» — готовый ролик появится здесь.")
+            self.b_play.setText("▶ Смотреть")
+            self.b_play.setEnabled(False)
+            self.b_prev.setEnabled(False)
+            self.b_next.setEnabled(False)
+            self.chk_loop.setEnabled(False)
+            self.vol.setEnabled(False)
+            self.slider.setEnabled(False)
+            self.slider.setRange(0, 0)
+            self.time_lbl.setText("0:00 / 0:00")
+            self.p.stop()
+            self.p.setSource(QUrl())
+            return
+        self.b_play.setEnabled(True)
+        self.chk_loop.setEnabled(True)
+        self.vol.setEnabled(True)
+        self.slider.setEnabled(True)
+        self._on_select(row)
+
+    def _update_nav(self):
+        row = self.lst.currentRow()
+        n = self.lst.count()
+        self.b_prev.setEnabled(row > 0)
+        self.b_next.setEnabled(0 <= row < n - 1)
+
+    def _on_select(self, row):
+        if row < 0:
+            return
+        self._update_nav()
+        self._load_current()
+
+    def _load_current(self):
+        row = self.lst.currentRow()
+        if row < 0 or row >= self.lst.count():
+            return
+        p = self.lst.item(row).data(Qt.UserRole)
+        if not p or not os.path.isfile(p):
+            return
+        self.slider.setRange(0, 0)
+        self.time_lbl.setText("0:00 / 0:00")
+        self.p.stop()
+        self.p.setSource(QUrl.fromLocalFile(p))
+        self.p.play()
+        self.b_play.setText("⏸ Пауза")
+        try:
+            sz = os.path.getsize(p)
+            mt = os.path.getmtime(p)
+            dt = time.strftime("%d.%m.%Y %H:%M", time.localtime(mt))
+            self.meta.setText(f"{os.path.basename(p)}\n{dt} · {core.fmt_size(sz)}")
+        except OSError:
+            self.meta.setText(os.path.basename(p))
+
+    def _toggle_play(self):
+        st = self.p.playbackState()
+        if st == QMediaPlayer.PlayingState:
+            self.p.pause()
+            self.b_play.setText("▶ Продолжить")
+        elif st == QMediaPlayer.PausedState:
+            self.p.play()
+            self.b_play.setText("⏸ Пауза")
+        else:
+            if self.p.position() >= self.p.duration() > 0:
+                self.p.setPosition(0)
+            self.p.play()
+            self.b_play.setText("⏸ Пауза")
+
+    def _prev(self):
+        row = self.lst.currentRow()
+        if row > 0:
+            self.lst.setCurrentRow(row - 1)
+
+    def _next(self):
+        row = self.lst.currentRow()
+        if row < self.lst.count() - 1:
+            self.lst.setCurrentRow(row + 1)
+
+    def _set_vol(self, v):
+        self.ao.setVolume(v / 100.0)
+
+    def _slider_pressed(self):
+        self._slider_dragging = True
+
+    def _slider_released(self):
+        self._slider_dragging = False
+        self.p.setPosition(self.slider.value())
+
+    def _slider_moved(self, v):
+        if self._slider_dragging:
+            self.time_lbl.setText(f"{fmt(v / 1000)} / {fmt(self.p.duration() / 1000)}")
+
+    def _on_pos(self, ms):
+        if not self._slider_dragging:
+            self.slider.setValue(ms)
+        self.time_lbl.setText(f"{fmt(ms / 1000)} / {fmt(self.p.duration() / 1000)}")
+
+    def _on_dur(self, d):
+        self.slider.setRange(0, max(0, d))
+
+    def _on_err(self, err, msg):
+        self.meta.setText(f"Ошибка воспроизведения: {msg}")
+
+    def _on_status(self, st):
+        if st == QMediaPlayer.EndOfMedia:
+            self.p.setPosition(0)
+            if self.chk_loop.isChecked():
+                self.p.play()
+                self.b_play.setText("⏸ Пауза")
+            else:
+                self.b_play.setText("🔁 Смотреть снова")
+
+    def _open_folder(self):
+        try:
+            os.makedirs(AI_MOVIES_DIR, exist_ok=True)
+            os.startfile(AI_MOVIES_DIR)
+        except OSError as e:
+            self.meta.setText(f"Не удалось открыть папку: {e}")
+
+
 class TextDialog(QDialog):
     """Окно с готовым текстом (оценка клипа, серия) — результат можно скопировать."""
 
@@ -749,7 +1023,8 @@ class AiMovieDialog(QDialog):
         lay.addWidget(bl)
         hint = QLabel("«Только сценарий» — быстро и без Blender: сохранит .txt и .json. "
                       "«Создать ролик» — озвучка, звук, 3D-рендер и готовый MP4 в папке "
-                      "ClipMaker\\ai_movies.")
+                      "ClipMaker\\ai_movies. Готовый ролик откроется в финальном просмотрщике; "
+                      "все недавние ролики доступны через «🎞 Готовые ИИ-ролики».")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#9fb0c4; font-size:11px;")
         lay.addWidget(hint)
@@ -1021,7 +1296,8 @@ class Main(QMainWindow):
                        "&nbsp;→&nbsp; <b>3.</b> выберите клип в списке и поправьте границы/тексты &nbsp;→&nbsp; "
                        "<b>4.</b> «Сохранить ролик…»<br>"
                        "<b>Или:</b> «🎬 Создать ИИ-ролик 3D» — вставьте промт или напишите тему, "
-                       "ИИ придумает сценарий и соберёт 3D-мультфильм.")
+                       "ИИ придумает сценарий и соберёт 3D-мультфильм. "
+                       "Готовые ролики — в «🎞 Готовые ИИ-ролики».")
         steps.setWordWrap(True)
         steps.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
                             "border-radius:6px; padding:6px;")
@@ -1064,6 +1340,10 @@ class Main(QMainWindow):
                                 "и соберёт ролик. Можно сохранить только сценарий.\n"
                                 "Для готового видео нужен Blender.")
         self.b_movie.clicked.connect(self.ai_movie)
+        self.b_movies = QPushButton("🎞 Готовые ИИ-ролики")
+        self.b_movies.setToolTip("Открыть просмотр недавних ИИ-роликов из ClipMaker\\ai_movies:\n"
+                                 "пересмотреть, переключаться между роликами, повтор, открыть папку.")
+        self.b_movies.clicked.connect(self.ai_movies)
         self.stage = QLabel("")
         self.stage.setWordWrap(True)
         self.stage.setStyleSheet("color:#cfd8e3; background:#242830; border:1px solid #38404c; "
@@ -1296,7 +1576,7 @@ class Main(QMainWindow):
         self.pbar.setRange(0, 100)
         self.pbar.setVisible(False)
         self.pbar.setToolTip("Прогресс текущей операции: скачивание или рендер")
-        self.btns = [self.b_find, self.b_movie, b_improve, b_review, b_series, b_cover, b_clean, b_pv, b_save, b_all]
+        self.btns = [self.b_find, self.b_movie, self.b_movies, b_improve, b_review, b_series, b_cover, b_clean, b_pv, b_save, b_all]
 
         for sig in (self.ttl.textChanged, self.caption.textChanged, self.tags.textChanged,
                     self.voice.textChanged, self.music.textChanged,
@@ -1324,6 +1604,7 @@ class Main(QMainWindow):
                    box(QHBoxLayout, QLabel("Скачать первые:"), self.yt_first),
                    box(QHBoxLayout, self.b_find, self.b_stop), self.stage,
                    self.b_movie,
+                   self.b_movies,
                    box(QHBoxLayout, QLabel("Модель речи:"), self.wmodel),
                    box(QHBoxLayout, self.ai, self.ai_prov, self.model),
                    box(QHBoxLayout, self.api_key), self.ai_state,
@@ -2444,7 +2725,7 @@ class Main(QMainWindow):
         chat = make3d.movie_chat(pref, model, self._keys.get(pref, ""),
                                  log=self.bus.msg.emit, stop_event=self._stop)
         voice = core.VOICES.get(voice_label, next(iter(core.VOICES.values())))
-        out_dir = os.path.join(core.DATA_DIR, "ai_movies")
+        out_dir = AI_MOVIES_DIR
         try:
             os.makedirs(out_dir, exist_ok=True)
         except OSError as e:
@@ -2491,8 +2772,7 @@ class Main(QMainWindow):
             msg = f"🎬 Готов ИИ-ролик: {out}"
             self.add_log(msg)
             self.status.setText(f"Готово: {os.path.basename(out)}")
-            self.pv = Preview(out, self)
-            self.pv.show()
+            AiMoviesDialog(self, select_path=out).exec()
             return
         txt = r.get("txt") or ""
         self.add_log(f"📝 Сценарий ИИ-ролика сохранён: {txt}")
@@ -2504,6 +2784,12 @@ class Main(QMainWindow):
         title = (r.get("data") or {}).get("title") or "Сценарий"
         self._script_dlg = TextDialog(f"Сценарий ИИ-ролика: {title}", body, self)
         self._script_dlg.show()
+
+    def ai_movies(self):
+        if self.busy:
+            self.status.setText("Дождитесь окончания текущей операции.")
+            return
+        AiMoviesDialog(self).exec()
 
     # --- ИИ улучшает конкретный клип ---
     def improve(self):
