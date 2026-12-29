@@ -39,6 +39,8 @@ SIT_ANIMS = ("Sit_Chair_Idle", "Sit_Floor_Idle")
 BASE_ANIM_MODELS = ("hero",) + EXTRA_CHARS
 # hero ~1.57 м — чуть укрупняем, чтобы не терялась рядом с крупными KayKit (~2.1 м)
 MODEL_SCALE = {"hero": 1.2}
+# некоторые GLB (Soldier) смотрят в +Y, а не в -Y: доворачиваем к камере
+MODEL_YAW = {"Soldier": math.pi}
 # перекраска одежды (multiply-тон) — свежий вид в каждой сцене
 TINTS = ((1.0, 1.0, 1.0), (1.0, .9, .82), (.82, .9, 1.0), (.95, .84, .95), (.86, 1.0, .88))
 # эмоция -> (сдвиг бровей по высоте *высота головы*, направление: 0 ровно,
@@ -734,13 +736,20 @@ def camera_frame(sc, n, chars, sp, t, k, cam):
     center = sum(anchors, Vector((0, 0, 0))) / len(anchors)
     close = sc.get("shot") == "close"
     one = len(chars) <= 1
+    sep = max(a.x for a in anchors) - min(a.x for a in anchors) if not one else 0.0
+    # горизонтальная половина кадра на 1 м дистанции (портретный кадр уже, чем пейзажный)
+    scene = bpy.context.scene
+    aspect = scene.render.resolution_x / max(1, scene.render.resolution_y)
+    half_tan = min(aspect, 1.0) * cam.data.sensor_width * .5 / cam.data.lens
     wide = Vector((2.2 * (k - .5) * (-1) ** n, -13 + 2 * k, 3.2))
     pos, aim = wide, Vector((0, 0, 1.5))
     if mode == "static":
         pass
     elif mode == "orbit":
-        focus = speaker * .35 + center * .65
-        radius = 7.6 if close else 11.2
+        focus = center                   # облетаем группу целиком, иначе второй герой выпадает
+        radius = 6.2 if close else 9.4
+        if not one:                      # вписываем обоих с запасом по ширине
+            radius = max(radius, min(15.0, (sep * .5 + (.35 if close else .65)) / half_tan))
         swing = (.42 if close else .5) * (1 if n % 2 == 0 else -1)
         ang = -.22 + swing * (k - .5) * 2
         pos = Vector((focus.x + math.sin(ang) * radius, focus.y - math.cos(ang) * radius,
@@ -752,19 +761,21 @@ def camera_frame(sc, n, chars, sp, t, k, cam):
         if close:
             b = 0.0 if k <= .45 else min((k - .45) / .12, 1)
             b = b * b * (3 - 2 * b)
-            near = Vector((speaker.x * 1.2, -9.2 + 1.5 * k, 2.25))
-            goal = Vector((speaker.x, speaker.y, max(1.1, min(1.65, speaker.z))))
+            near = Vector((speaker.x * .85, -8.6 + 3.3 * k, 1.95))
+            goal = Vector((speaker.x, speaker.y, max(1.15, min(1.65, speaker.z))))
             pos, aim = pos.lerp(near, b), aim.lerp(goal, b)
     else:  # follow / handheld: плавно сопровождаем говорящего
-        focus = speaker if one else speaker * .55 + center * .45
-        radius_y = -6.9 if close else (-10.6 if one else -11.4)
-        height = 2.0 if close else 2.65
+        if one:
+            dist = 5.9 if close else 10.4
+            aim_x = pos_x = speaker.x
+        else:                            # двоих вписываем в кадр и подъезжаем по мере сближения
+            dist = (sep * .5 + (.35 if close else .8)) / half_tan
+            dist = max(5.9 if close else 8.2, min(dist, 18.5))
+            aim_x = pos_x = center.x
         sway = .38 * math.sin((n + 1) * .8 + 1.6 * k * math.pi)
-        pos = Vector((focus.x * .95 + sway if one else center.x * .9 + sway * .6,
-                      radius_y + .9 * k,
-                      height + .12 * math.sin(2 * math.pi * k + n)))
-        aim = Vector((focus.x if close else center.x * .75 + focus.x * .25,
-                      focus.y, focus.z + .12 if close else 1.42))
+        pos = Vector((pos_x + sway * (.65 if one else .45), -dist + .6 * k,
+                      (1.85 if close else 2.65) + .12 * math.sin(2 * math.pi * k + n)))
+        aim = Vector((aim_x, center.y, center.z + .12 if close else 1.45))
         if mode == "handheld":
             pos += Vector((.07 * math.sin(t * 3.9 + n) + .025 * math.sin(t * 8.3),
                            0, .05 * math.sin(t * 4.7 + n * .6)))
@@ -943,7 +954,8 @@ for n, sc in enumerate(data["scenes"]):
                 x += (side or -1) * 3 * (1 - p)
             root.location.x, root.location.y = x, 0
             # модель смотрит в камеру (-Y); идущий поворачивается по ходу движения
-            root.rotation_euler.z = -(side or -1) * (math.pi / 2 if moving else .45 if side else 0)
+            root.rotation_euler.z = MODEL_YAW.get(models[i], 0.0) - (side or -1) * (
+                math.pi / 2 if moving else .45 if side else 0)
             delay = sc["duration"] * .35
             if isinstance(rig, dict):
                 if act in ONCE:
