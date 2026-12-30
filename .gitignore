@@ -39,6 +39,7 @@ files.zip
 # в репозитории: героиня hero и KayKit в glTF-версии (чтобы не копировать вручную)
 /assets/*
 !/assets/hero.glb
+!/assets/heroes/
 !/assets/README.md
 !/assets/chars/
 !/assets/city/
@@ -57,6 +58,7 @@ files.zip
 # служебные файлы вложенных репозиториев KayKit (локальные, не в git)
 /assets/*/.git*
 /assets/*/README.md
+!/assets/heroes/README.md
 /assets/*/LICENSE.txt
 /assets/*/icon.png
 /assets/*/addons/*/Assets/LICENSE.txt

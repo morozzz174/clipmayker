@@ -463,3 +463,22 @@ scene3d.py/app.py`, `scripts\check.ps1` (9 провайдеров, код 0),
 - [x] **Документация и версия:** README, ROADMAP, `assets/README.md`, `VERSION`
   и `APP_VERSION` = 1.5.7. Коммиты: `5b0ba02` (камера/FPS/extra), `6392a8c`
   (ориентация и кадрирование); DOF и документация — отдельным коммитом.
+- [x] **1.5.8 — реестр героев (`heroes.py`):**
+  - автопоиск моделей в `assets/hero.glb`, `assets/heroes/` (в git) и
+    `assets/extra/` (локально); `assets/heroes/heroes.json` задаёт пол, масштаб,
+    `yaw_deg`, `sit` и ручной маппинг клипов;
+  - имена анимаций читаются из GLB/GLTF без Blender; `canonical_clip()` и
+    `build_action_map()` сами распознают варианты (`Idle_Character`, `Walk`,
+    `Run`, `agree`, `headShake`, `pick_up`), отбрасывают `TPose` и клипы пальцев
+    (`Idle_mixamorig:LeftHandPinky3`) и выбирают по одному клипу на действие;
+  - `scene3d.py` кастует только героев реестра: `hero` (female) + `Soldier`/`Xbot`
+    (male, extra) + любые новые GLB; при отсутствии модели нужного пола рисует
+    процедурного героя (`make_figure`); `KayKit`-персонажи отключены от выбора;
+  - `heroes/README.md` — инструкция по добавлению своих героев; `assets/README.md`
+    обновлён: KayKit-персонажи не используются, город/мебель ждут замены;
+  - проверки: `scripts\check.ps1 -WithUi` (реестр: 3 модели, registry OK; 10 UI,
+    галерея OK); Blender smoke: диалог `hero` + `Soldier` (2 сцены, 4 кадра) и
+    соло `hero`/`Xbot` (3 сцены, 6 кадров), EEVEE Legacy, exit 0; кадры в
+    `%TEMP%\opencode\cm_registry_smoke`.
+  - следующий шаг: полностью убрать KayKit-ассеты и заменить окружение
+    (город/мебель) на три-js/Poly Haven/собственные сцены.

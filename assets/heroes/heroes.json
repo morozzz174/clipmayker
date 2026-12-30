@@ -1,0 +1,13 @@
+{
+  "hero": {
+    "gender": "female",
+    "scale": 1.2
+  },
+  "Soldier": {
+    "gender": "male",
+    "yaw_deg": 180
+  },
+  "Xbot": {
+    "gender": "male"
+  }
+}

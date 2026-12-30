@@ -35,7 +35,9 @@ $files = @(
     'editor.py',
     'make3d.py',
     'vision.py',
-    'batch.py'
+    'batch.py',
+    'heroes.py',
+    'scene3d.py'
 ) | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) }
 
 if ($files.Count -lt 4) {
@@ -77,6 +79,52 @@ if ($LASTEXITCODE -ne 0) {
     Fail 'Core import/provider checks failed.'
 }
 
+$heroCode = @'
+import sys
+sys.path.insert(0, r".")
+import heroes
+
+def fail(message):
+    raise AssertionError(message)
+
+assert heroes.canonical_clip("Idle_Character")[0] == "Idle"
+assert heroes.canonical_clip("Walk_Character")[0] == "Walking_A"
+assert heroes.canonical_clip("Run_Character")[0] == "Running_A"
+assert heroes.canonical_clip("headShake_Armature")[0] == "Interact"
+assert heroes.canonical_clip("TPose_Character")[0] is None
+assert heroes.canonical_clip("Idle_mixamorig:LeftHandPinky3")[0] is None
+clips = ["Idle_Character", "Walk_Character", "Run_Character", "TPose_Character",
+         "Idle_mixamorig:LeftHandPinky3"]
+mapping = heroes.build_action_map(clips)
+assert mapping.get("Idle_Character") == "Idle", mapping
+assert mapping.get("Walk_Character") == "Walking_A", mapping
+assert mapping.get("Run_Character") == "Running_A", mapping
+assert "TPose_Character" not in mapping, mapping
+assert "Idle_mixamorig:LeftHandPinky3" not in mapping, mapping
+manual = heroes.build_action_map(["Walk_Character", "Custom_Cheer"], {"Custom_Cheer": "wave"})
+assert manual == {"Walk_Character": "Walking_A", "Custom_Cheer": "Cheer"}, manual
+registry = heroes.build_registry(r"assets", warn=fail)
+if "hero" in registry:
+    hero = registry["hero"]
+    assert hero["gender"] == "female", hero
+    assert abs(hero["scale"] - 1.2) < 0.001, hero
+    assert hero["sit"] and "Sit_Chair_Idle" in hero["available"], hero
+if "Soldier" in registry:
+    soldier = registry["Soldier"]
+    assert soldier["gender"] == "male", soldier
+    assert {"Idle", "Walking_A", "Running_A"} <= set(soldier["available"]), soldier
+    assert abs(soldier["yaw"] - 3.14159265) < 0.001, soldier
+if "Xbot" in registry:
+    xbot = registry["Xbot"]
+    assert xbot["gender"] == "male", xbot
+    assert {"Idle", "Walking_A", "Running_A", "Interact", "Cheer"} <= set(xbot["available"]), xbot
+print("hero registry OK: %d models" % len(registry))
+'@
+$heroCode | & $python -
+if ($LASTEXITCODE -ne 0) {
+    Fail 'Hero registry checks failed.'
+}
+
 if ($WithUi) {
     $env:QT_QPA_PLATFORM = 'offscreen'
     $uiCode = @'
@@ -112,7 +160,7 @@ try:
     dlg = editor.AiMoviesDialog(None)
     assert dlg.lst.count() == 0, "expected empty gallery"
     assert not dlg.b_play.isEnabled(), "play should be disabled on empty gallery"
-    assert "пока нет" in dlg.meta.text().lower(), dlg.meta.text()
+    assert "\u043f\u043e\u043a\u0430 \u043d\u0435\u0442" in dlg.meta.text().lower(), dlg.meta.text()
     old = os.path.join(tmp, "old.mp4")
     new = os.path.join(tmp, "new.MP4")
     junk = os.path.join(tmp, "junk.txt")

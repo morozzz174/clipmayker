@@ -2,6 +2,9 @@
 import bpy, glob, json, math, os, sys
 from mathutils import Matrix, Vector
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import heroes
+
 job, out = sys.argv[sys.argv.index("--") + 1:][:2]
 data = json.load(open(job, encoding="utf-8"))
 try:
@@ -11,36 +14,26 @@ except (TypeError, ValueError):
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 FILES = {os.path.splitext(os.path.basename(p))[0]: p
          for ext in ("gltf", "glb") for p in glob.glob(os.path.join(ASSETS, "**", "*." + ext), recursive=True)}
-ANIM = {"walk": "Walking_A", "talk": "Interact", "wave": "Cheer", "stand": "Idle", "sit": "Sit_Chair_Idle",
-        "run": "Running_A", "jump": "Jump_Full_Short", "fall": "Death_A", "punch": "Unarmed_Melee_Attack_Punch_A",
-        "pickup": "PickUp", "throw": "Throw", "scared": "Dodge_Backward", "lie": "Lie_Idle"}
+HEROES = heroes.build_registry(ASSETS, warn=lambda m: print("HEROES_WARN", m, flush=True))
+for _hname, _hero in HEROES.items():
+    FILES[_hname] = _hero["path"]
+ANIM = heroes.SEMANTIC_ACTIONS
 ONCE = ("jump", "fall", "punch", "pickup", "throw", "scared")  # играются один раз в середине сцены
-# дополнительные модели высокого качества (assets/extra, лицензии проверить перед публикацией):
-# приводят свои действия к каноническим именам ANIM, чтобы play() работал единообразно
-EXTRA_ACTION_MAP = {
-    "Soldier": {"Idle_Character": "Idle", "Walk_Character": "Walking_A", "Run_Character": "Running_A"},
-    "Xbot": {"idle_Armature": "Idle", "walk_Armature": "Walking_A", "run_Armature": "Running_A",
-             "agree_Armature": "Cheer", "headShake_Armature": "Interact"},
-}
-EXTRA_CHARS = tuple(m for m in EXTRA_ACTION_MAP if m in FILES)
-# --- разнообразие персонажей: модели по полу говорящего + вариативность ---
-# уникальная героиня hero (assets/hero.glb) — только если файл есть в assets
-FEMALE_MODELS = ("hero", "Rogue", "Mage") if "hero" in FILES else ("Rogue", "Mage")
-MALE_MODELS = EXTRA_CHARS if EXTRA_CHARS else ("Barbarian", "Knight", "Rogue_Hooded")
-CORE_MODELS = tuple(m for m in (("hero",) if "hero" in FILES else ()) + EXTRA_CHARS if m in FILES)
-DEFAULT_MODELS = CORE_MODELS + tuple(m for m in ("Rogue", "Mage", "Barbarian", "Knight", "Rogue_Hooded")
-                                     if m in FILES)
-# talk/walk/run/sit: несколько анимаций, выбираются по номеру сцены и персонажа
-TALK_ANIMS = ("Interact", "Use_Item", "Spellcast_Raise")
-WALK_ANIMS = ("Walking_A", "Walking_B", "Walking_C")
-RUN_ANIMS = ("Running_A", "Running_B")
-SIT_ANIMS = ("Sit_Chair_Idle", "Sit_Floor_Idle")
-# hero (VRoid + Mixamo) и extra-модели: только базовые клипы ANIM, без вариантов KayKit
-BASE_ANIM_MODELS = ("hero",) + EXTRA_CHARS
-# hero ~1.57 м — чуть укрупняем, чтобы не терялась рядом с крупными KayKit (~2.1 м)
-MODEL_SCALE = {"hero": 1.2}
-# некоторые GLB (Soldier) смотрят в +Y, а не в -Y: доворачиваем к камере
-MODEL_YAW = {"Soldier": math.pi}
+# --- реестр героев: assets/hero.glb, assets/heroes/ (git) и assets/extra/ (локально) ---
+# пол, масштаб, поворот и маппинг клипов задаются в heroes.json; имена анимаций
+# автоматически сводятся к каноническим ANIM (см. heroes.py).
+FEMALE_BASE = tuple(n for n, h in HEROES.items() if h["gender"] == "female")
+MALE_BASE = tuple(n for n, h in HEROES.items() if h["gender"] == "male")
+ANY_MODELS = tuple(n for n, h in HEROES.items() if h["gender"] == "any")
+ALL_MODELS = tuple(HEROES)
+# "any" модели подходят на любую роль, но явные male/female всегда в приоритете
+FEMALE_MODELS = FEMALE_BASE + ANY_MODELS
+MALE_MODELS = MALE_BASE + ANY_MODELS
+MODEL_SCALE = {n: h["scale"] for n, h in HEROES.items()}
+MODEL_YAW = {n: h["yaw"] for n, h in HEROES.items()}
+SIT_CAPABLE = tuple(n for n, h in HEROES.items() if h["sit"])
+print("HERO_REGISTRY", len(HEROES),
+      [(n, h["source"], h["gender"], len(h["available"]), h["sit"]) for n, h in HEROES.items()], flush=True)
 # перекраска одежды (multiply-тон) — свежий вид в каждой сцене
 TINTS = ((1.0, 1.0, 1.0), (1.0, .9, .82), (.82, .9, 1.0), (.95, .84, .95), (.86, 1.0, .88))
 # эмоция -> (сдвиг бровей по высоте *высота головы*, направление: 0 ровно,
@@ -52,44 +45,53 @@ BROW_EMOTION = {
 }
 
 
-def cast_models(sc, n):
-    """Модели героев сцены: говорящий — по gender, собеседник — другого пола.
+def _figure_name(i):
+    return "figure" if i == 0 else "figure%d" % (i + 1)
 
-    Без известного пола — любая модель, но стабильная (по номеру сцены),
-    чтобы в кадре не повторяться от сцены к сцене.
+
+def _pick_model(pool, start, used):
+    if not pool:
+        return None
+    for k in range(len(pool)):
+        name = pool[(start + k) % len(pool)]
+        if name not in used:
+            return name
+    return pool[start % len(pool)]
+
+
+def cast_models(sc, n):
+    """Модели героев сцены из реестра: говорящий — по gender, собеседник — другого пола.
+
+    Если моделей нужного пола нет, используется процедурный герой make_figure.
+    Без известного пола — любая модель, но стабильная (по номеру сцены), чтобы
+    в кадре не повторяться от сцены к сцене.
     """
     g = str(sc.get("gender") or "").strip().lower()
     focus = 1 if str(sc.get("focus") or "0") == "1" else 0
     cnt = min(2, len(sc.get("characters") or []) or 1)
-    if g == "female" and cnt == 1 and "hero" in FILES:
+    if not ALL_MODELS:
+        return [_figure_name(i) for i in range(cnt)]
+    if g == "female" and cnt == 1 and "hero" in FEMALE_MODELS:
         return ["hero"]                      # единственная героиня в кадре — всегда hero
-    out = []
+    if g in ("male", "female") and cnt == 1:
+        pool = MALE_MODELS if g == "male" else FEMALE_MODELS
+        return [_pick_model(pool, n, set()) or _figure_name(0)]
+    used, out = set(), []
     for i in range(cnt):
-        if g in ("male", "female"):
-            pool = (MALE_MODELS if g == "male" else FEMALE_MODELS) if i == focus else \
-                   (FEMALE_MODELS if g == "male" else MALE_MODELS)
-            if pool is FEMALE_MODELS and "hero" in FILES:
-                out.append("hero")
-            else:
-                out.append(pool[(n + (i if pool is MALE_MODELS else 0)) % len(pool)])
+        if g == "male":
+            pool = MALE_MODELS if i == focus else FEMALE_MODELS
+        elif g == "female":
+            pool = FEMALE_MODELS if i == focus else MALE_MODELS
         else:
-            pool = CORE_MODELS if len(CORE_MODELS) >= cnt else DEFAULT_MODELS
-            out.append(pool[(n + i) % len(pool)])
+            pool = ALL_MODELS
+        name = _pick_model(pool, n + i, used) or _figure_name(i)
+        used.add(name)
+        out.append(name)
     return out
 
 
 def anim_name(act, n, i, model=""):
-    """Имя анимации для действия: по номеру сцены и персонажа (вариативность)."""
-    if model in BASE_ANIM_MODELS:
-        return ANIM[act]
-    if act == "talk":
-        return TALK_ANIMS[(n + i) % len(TALK_ANIMS)]
-    if act == "walk":
-        return WALK_ANIMS[(n + i) % len(WALK_ANIMS)]
-    if act == "run":
-        return RUN_ANIMS[(n + i) % len(RUN_ANIMS)]
-    if act == "sit":
-        return SIT_ANIMS[(n + i) % len(SIT_ANIMS)]
+    """Каноническое имя клипа: реестр уже привёл анимации модели к ANIM."""
     return ANIM[act]
 
 
@@ -349,11 +351,13 @@ def character(name, scale=1.0, n=0, i=0):
     for tr in list(rig.animation_data.nla_tracks):
         rig.animation_data.nla_tracks.remove(tr)
     actions = [a for a in bpy.data.actions if a not in before]
-    amap = EXTRA_ACTION_MAP.get(name)
+    hero = HEROES.get(name) or {}
+    amap = hero.get("actions") or {}
+    akeys = hero.get("action_keys") or {}
     if amap:
         for a in actions:
-            dst = amap.get(a.name)
-            if dst:
+            dst = amap.get(a.name) or akeys.get(heroes.action_lookup_key(a.name))
+            if dst and dst != a.name:
                 a.name = dst
     return root, rig, actions, objs
 
@@ -361,7 +365,7 @@ def character(name, scale=1.0, n=0, i=0):
 def make_brows(rig, objs, emotion, s=1.0):
     """Брови поверх лица (по эмоции сцены): привязываются к кости head.
 
-    Лица на KayKit нарисованы на текстуре и не анимируются — брови дают
+    Лица на текстурированных моделях не анимируются — брови дают
     живую мимику: приподняты (испуг/удивление), внутренние концы вверх
     (грусть) или вниз (злость/решимость).
     """
@@ -401,7 +405,7 @@ MOOD_KEYS = {
 
 
 def vroid_mood(objs, emotion):
-    """Мимика VRoid-героини через shape keys лица (аналог make_brows у KayKit)."""
+    """Мимика VRoid-героини через shape keys лица (аналог make_brows)."""
     preset = MOOD_KEYS.get(str(emotion or "").strip().lower(), ())
     for o in objs or []:
         if o.type != "MESH" or o.data.shape_keys is None:
@@ -630,9 +634,8 @@ DIALOG = len(GENDERS) == 2
 ARMS = ("arm", "wrist", "hand", "head", "chest")
 CAMERAS = ("follow", "orbit", "dolly", "handheld", "static")
 CAMERA_OVERRIDE = os.environ.get("CLIPMAKER_CAMERA", "").strip().lower()
-DIALOG_MALE = (EXTRA_CHARS[0] if EXTRA_CHARS else
-               ("Rogue_Hooded" if "Rogue_Hooded" in FILES else "Barbarian"))
-SIT_CAPABLE = ("hero", "Rogue", "Mage", "Barbarian", "Knight", "Rogue_Hooded")
+DIALOG_MALE = MALE_MODELS[0] if MALE_MODELS else "figure_m"
+DIALOG_FEMALE = "hero" if "hero" in FEMALE_MODELS else (FEMALE_MODELS[0] if FEMALE_MODELS else "figure_f")
 
 
 def pose_of(rig, actions, name, t):
@@ -692,7 +695,7 @@ def dialog_frame(sc, n, chars, cam, pen, t, k, models):
     if n == 0:  # общий план в начале
         pos, aim = Vector((.6 * (k - .5), -13.5 + k, 3.2)), Vector((0, 0, 1.4))
     elif models[who] == "hero":
-        # hero ниже и сидит ниже кресел KayKit: наезжаем ближе и целимся в её лицо
+        # hero ниже стандартного кресла: наезжаем ближе и целимся в её лицо
         bpy.context.view_layer.update()
         hb = chars[who][2].pose.bones.get("J_Bip_C_Head")
         aim = (chars[who][2].matrix_world @ hb.head + Vector((0, 0, .12))) if hb \
@@ -894,11 +897,9 @@ for n, sc in enumerate(data["scenes"]):
     sun((math.radians(70), 0, math.radians(-60)), .8, (.7, .8, 1))
     models = cast_models(sc, n)
     if DIALOG:  # одни и те же герои во всех сценах
-        fem = "hero" if "hero" in FILES else "Rogue"
-        models = [fem if GENDERS[i] == "female" else DIALOG_MALE for i in (0, 1)]
+        models = [DIALOG_FEMALE if GENDERS[i] == "female" else DIALOG_MALE for i in (0, 1)]
         if models[0] == models[1]:
-            alt = next((m for m in tuple(EXTRA_CHARS[1:]) + ("Knight", "Barbarian", "Rogue_Hooded")
-                        if m in FILES and m != models[0]), None)
+            alt = next((m for m in ALL_MODELS if m != models[0]), None)
             if alt:
                 models[1] = alt
     # за столом сидят только модели с клипом Sit_Chair_Idle; extra-герои стоят
@@ -915,9 +916,9 @@ for n, sc in enumerate(data["scenes"]):
                     o.hide_render = True
             if GENDERS[i] == "male":  # другой цвет одежды
                 tint(objs, (.45, .5, 1.0))
-        elif models[i] not in BASE_ANIM_MODELS:       # hero не перекрашиваем
+        elif models[i] not in HEROES:                 # модели реестра (hero/extra) не перекрашиваем
             tint(objs, TINTS[(n + i) % len(TINTS)])   # перекраска одежды
-    # hero (VRoid ~1.57 м) сидит ниже кресел KayKit — опускаем сиденье её стула
+    # hero (VRoid ~1.57 м) сидит ниже стандартного кресла — опускаем сиденье её стула
     pen = table_set(tuple(.425 if m == "hero" else .47 for m in models)) if seated else None
     if seated:  # старый большой стол за спинами не нужен
         for o in list(bpy.data.objects):
