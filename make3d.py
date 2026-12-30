@@ -203,7 +203,18 @@ def save_script(base, data):
     lines = [f"Название: {data.get('title') or '(без названия)'}",
              f"Стиль: {data.get('style') or '3D-мультфильм'}",
              f"Голос: {data.get('voice') or 'исходная речь'}",
-             f"Источник: {data.get('source', '')}", ""]
+             f"Источник: {data.get('source', '')}"]
+    custom_music = data.get("music")
+    if custom_music:
+        if isinstance(custom_music, dict):
+            try:
+                pct = int(round(float(custom_music.get("volume", 0.3)) * 100))
+            except (TypeError, ValueError):
+                pct = 30
+            lines.append(f"Своя музыка: {custom_music.get('file', '')} (громкость {pct}%)")
+        else:
+            lines.append(f"Своя музыка: {custom_music}")
+    lines.append("")
     for n, sc in enumerate(data.get("scenes", []), 1):
         lines.append(f"Сцена {n} ({sc.get('start', 0):.1f}–{sc.get('end', 0):.1f} с, "
                      f"{sc.get('location')} / {sc.get('shot')} / камера {sc.get('camera') or 'follow'}):")
@@ -381,6 +392,67 @@ def topic_plan(prompt, seconds, chat=None, log=None, fps=FPS_DEFAULT):
 
 
 SAMPLE_RATE = 44100
+MUSIC_VOLUME_DEFAULT = 0.3
+MUSIC_FILTER = ("Аудио (*.mp3 *.wav *.m4a *.aac *.ogg *.opus *.flac *.wma *.aiff *.aif *.mka);;"
+                "Все файлы (*.*)")
+
+
+def _music_volume(value):
+    """Громкость своей музыки в долях 0..1 (по умолчанию 0.3)."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        value = MUSIC_VOLUME_DEFAULT
+    return max(0.0, min(1.0, value))
+
+
+def normalize_music(music):
+    """Путь к своей музыке без кавычек; '' если музыка не выбрана."""
+    text = str(music or "").strip().strip('"').strip("'")
+    return os.path.abspath(os.path.expanduser(text)) if text else ""
+
+
+def check_music(music, ffmpeg=None):
+    """Проверить свою музыку до старта рендера: файл есть и читается ffmpeg.
+
+    Возвращает абсолютный путь или '' (если музыка не задана). Ошибки — с
+    понятным русским текстом, чтобы окно ИИ-ролика показало их сразу.
+    """
+    path = normalize_music(music)
+    if not path:
+        return ""
+    if not os.path.exists(path):
+        raise RuntimeError(f"Файл музыки не найден:\n{path}")
+    if not os.path.isfile(path):
+        raise RuntimeError(f"Это не файл музыки, а папка или устройство:\n{path}")
+    try:
+        if os.path.getsize(path) <= 0:
+            raise RuntimeError(f"Файл музыки пуст:\n{path}")
+    except OSError as e:
+        raise RuntimeError(f"Не удалось прочитать файл музыки:\n{path}\n{e}") from None
+    ffmpeg = ffmpeg or core.tool("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Не найден ffmpeg — без него нельзя обработать свою музыку.")
+    cmd = [ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-i", path,
+           "-map", "0:a:0", "-t", "1", "-f", "null", "-"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", creationflags=getattr(core, "NOWIN", 0),
+                           stdin=subprocess.DEVNULL, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"ffmpeg не смог проверить файл музыки за 60 с:\n{path}") from None
+    except OSError as e:
+        raise RuntimeError(f"Не удалось запустить ffmpeg для проверки музыки: {e}") from None
+    if p.returncode:
+        detail = (p.stderr or p.stdout or "").strip().splitlines()
+        tail = detail[-1][:240] if detail else f"код {p.returncode}"
+        raise RuntimeError(
+            f"Не удалось прочитать файл музыки «{os.path.basename(path)}»: "
+            "это не аудио или формат не поддерживается.\n"
+            f"Подробности ffmpeg: {tail}\n"
+            "Подойдут MP3, WAV, M4A, AAC, OGG, OPUS, FLAC, WMA и другие форматы, "
+            "которые понимает ffmpeg.")
+    return path
 
 
 def _decode_pcm(ffmpeg, mp3, stop_event=None):
@@ -488,7 +560,12 @@ def _add_sfx(buf, text, start, seed):
         _tone(buf, start, .32, 930 + seed * 25, .045, decay=6)
 
 
-def _mix_scene(sc, speech, index):
+def _mix_scene(sc, speech, index, with_music=True):
+    """Дорожка одной сцены: фоновый шум + (свой пэд) + речь + эффекты.
+
+    with_music=False отключает встроенный синтезированный пэд — так делается,
+    когда пользователь выбрал свою музыку (она подмешивается позже).
+    """
     dur = float(sc.get("duration") or 4.0)
     n = max(1, int(round(dur * SAMPLE_RATE)))
     buf = [0.0] * n
@@ -505,16 +582,17 @@ def _mix_scene(sc, speech, index):
     if any(k in amb for k in ("птиц", "bird")):
         for k in range(max(1, int(dur * .8))):
             _tone(buf, .4 + k * 1.25, .13, 1900 + 350 * (k % 3), .015, decay=12, mod=32)
-    minor = any(k in mus for k in ("тревог", "напряж", "страх", "печал", "груст", "тёмн", "темн", "драм", "тайн"))
-    root = 130.8 if any(k in mus for k in ("спокой", "тих", "нежн")) else 174.6
-    freqs = [root, root * (1.2 if minor else 1.26), root * 1.498]
-    for i in range(n):
-        t = i / SAMPLE_RATE
-        pad = (math.sin(2 * math.pi * freqs[0] * t) +
-               math.sin(2 * math.pi * freqs[1] * t) * .75 +
-               math.sin(2 * math.pi * freqs[2] * t) * .55)
-        env = .55 + .45 * math.sin(2 * math.pi * .09 * t + .3 * index)
-        buf[i] += pad * .018 * env
+    if with_music:
+        minor = any(k in mus for k in ("тревог", "напряж", "страх", "печал", "груст", "тёмн", "темн", "драм", "тайн"))
+        root = 130.8 if any(k in mus for k in ("спокой", "тих", "нежн")) else 174.6
+        freqs = [root, root * (1.2 if minor else 1.26), root * 1.498]
+        for i in range(n):
+            t = i / SAMPLE_RATE
+            pad = (math.sin(2 * math.pi * freqs[0] * t) +
+                   math.sin(2 * math.pi * freqs[1] * t) * .75 +
+                   math.sin(2 * math.pi * freqs[2] * t) * .55)
+            env = .55 + .45 * math.sin(2 * math.pi * .09 * t + .3 * index)
+            buf[i] += pad * .018 * env
     if speech:
         off = int(.3 * SAMPLE_RATE)
         m = min(len(speech), n - off)
@@ -599,12 +677,21 @@ STYLE = {"happy": ("+10%", "+15Hz"), "sad": ("-12%", "-10Hz"), "surprised": ("+8
 HERO_VOICES = ("ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural")  # герой 0 и герой 1
 
 
-def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None):
-    """Озвучка реплик + фоновые шумы/музыка/эффекты → WAV и общий SRT."""
+def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None,
+                      music=None, music_volume=MUSIC_VOLUME_DEFAULT):
+    """Озвучка реплик + фоновые шумы/музыка/эффекты → WAV и общий SRT.
+
+    Если задана своя музыка (music), встроенный синтезированный пэд не
+    добавляется: трек зацикливается до общей длительности ролика, плавно
+    входит и затихает в конце и подмешивается к речи, шумам и эффектам с
+    громкостью music_volume (0..1).
+    """
     log = log or (lambda m: None)
     scenes = data.get("scenes") or []
     if not scenes:
         raise RuntimeError("В сценарии нет сцен")
+    music = check_music(music, ffmpeg)
+    music_volume = _music_volume(music_volume)
     speeches, tts_srts = [], []
     dialog = any(len(sc.get("characters") or []) > 1 for sc in scenes)
     for i, sc in enumerate(scenes):
@@ -658,7 +745,7 @@ def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None):
             d = float(sc["duration"])
             sc["start"], sc["end"] = round(t, 2), round(t + d, 2)
             t += d
-            wf.writeframes(_mix_scene(sc, speech, i).tobytes())
+            wf.writeframes(_mix_scene(sc, speech, i, with_music=not music).tobytes())
             offset = sc["start"] + .3
             parsed = _read_srt(tts_srts[i]) if tts_srts[i] else []
             if parsed:
@@ -668,6 +755,13 @@ def build_topic_audio(data, voice, wd, ffmpeg, log=None, stop_event=None):
             else:
                 cues.append((offset, offset + len(speech) / SAMPLE_RATE, sc["speech"]))
     core.write_srt(cap, cues)
+    if music:
+        ffmpeg = ffmpeg or core.tool("ffmpeg")
+        log(f"Своя музыка: «{os.path.basename(music)}» — зацикливаю до {t:.1f} с, "
+            f"громкость {int(round(music_volume * 100))}%…")
+        mixed = os.path.join(wd, "movie_audio_music.wav")
+        audio = _mix_topic_music(audio, music, t, music_volume, mixed, ffmpeg,
+                                 stop_event=stop_event)
     return audio, cap
 
 
@@ -722,6 +816,45 @@ def _run_tool(cmd, cwd=None, label="", stop_event=None, env=None, on_line=None):
             out.seek(0)
             tail = "\n".join(out.read().splitlines()[-12:])
             raise RuntimeError(f"{label}: код {p.returncode}\n{tail}")
+
+
+def _mix_topic_music(base_wav, music, total_dur, volume, out_wav, ffmpeg, stop_event=None):
+    """Подмешать свою музыку к готовой дорожке ролика (WAV → WAV, mono 44.1 кГц).
+
+    Музыка зацикливается (-stream_loop -1) и обрезается по длительности ролика,
+    получает громкость volume, плавное появление и затухание в конце; микс идёт
+    без нормализации (normalize=0), чтобы не менять громкость речи, а лимитер
+    только страхует от перегруза.
+    """
+    total_dur = max(0.05, float(total_dur))
+    fade_in = min(0.8, total_dur * 0.1)
+    fade_out = min(1.5, total_dur * 0.15)
+    if fade_in + fade_out > total_dur:
+        k = total_dur / (fade_in + fade_out)
+        fade_in, fade_out = fade_in * k, fade_out * k
+    fade_out_start = max(0.0, total_dur - fade_out)
+    fc = (
+        f"[0:a]aresample={SAMPLE_RATE},aformat=channel_layouts=mono[base];"
+        f"[1:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+        f"volume={volume:.4f},"
+        f"afade=t=in:st=0:d={fade_in:.3f},"
+        f"afade=t=out:st={fade_out_start:.3f}:d={fade_out:.3f},"
+        f"aresample={SAMPLE_RATE},aformat=channel_layouts=mono[bgm];"
+        f"[base][bgm]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,"
+        f"alimiter=limit=0.95:level=false:latency=true[out]"
+    )
+    cmd = [ffmpeg, "-y", "-hide_banner", "-v", "error", "-nostdin",
+           "-i", base_wav, "-stream_loop", "-1", "-i", music,
+           "-filter_complex", fc, "-map", "[out]", "-t", f"{total_dur:.3f}",
+           "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", out_wav]
+    try:
+        _run_tool(cmd, cwd=os.path.dirname(out_wav) or ".", label="Музыка",
+                  stop_event=stop_event)
+    except core.StopRequested:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"Не удалось смешать свою музыку с озвучкой: {e}") from e
+    return out_wav
 
 
 def blender_with_fallback(cmd, cwd, log=None, stop_event=None, on_line=None):
@@ -896,8 +1029,15 @@ def render_topic(scenes, fps, wd, audio, cap, output, blender, ffmpeg,
 
 
 def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=True,
-               log=None, progress=None, stop_event=None, fps=FPS_DEFAULT):
-    """Полный цикл: промт/тема → ИИ-сценарий → озвучка/звук → 3D-рендер."""
+               log=None, progress=None, stop_event=None, fps=FPS_DEFAULT,
+               music=None, music_volume=MUSIC_VOLUME_DEFAULT):
+    """Полный цикл: промт/тема → ИИ-сценарий → озвучка/звук → 3D-рендер.
+
+    music — необязательный путь к своей музыке (MP3, WAV, M4A, AAC, OGG, OPUS,
+    FLAC, WMA…): заменяет встроенный синтезированный пэд, зацикливается до конца
+    ролика и подмешивается с громкостью music_volume (0..1). В режиме
+    «только сценарий» (render=False) музыка не проверяется и не используется.
+    """
     log = log or print
     progress = progress or (lambda p: None)
     progress(3)
@@ -905,8 +1045,16 @@ def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=
         fps = max(8, min(60, int(fps or FPS_DEFAULT)))
     except (TypeError, ValueError):
         fps = FPS_DEFAULT
+    # свою музыку проверяем сразу, до обращения к ИИ и рендера
+    music = check_music(music) if render else ""
+    music_volume = _music_volume(music_volume)
+    if music:
+        log(f"Своя музыка: «{os.path.basename(music)}» (громкость "
+            f"{int(round(music_volume * 100))}%) — заменяю встроенную фоновую музыку.")
     data = topic_plan(prompt, seconds, chat, log=log, fps=fps)
     data["fps"] = fps
+    if music:
+        data["music"] = {"file": music, "volume": round(music_volume, 3)}
     stunt_reactions(data.get("scenes") or [])
     core.check_stop_event(stop_event)
     base = script_base or (os.path.splitext(os.path.abspath(out_base))[0] + "_script")
@@ -922,8 +1070,10 @@ def make_topic(prompt, seconds, voice, chat, out_base, script_base=None, render=
         raise RuntimeError(f"{e}\nСценарий сохранён: {tp}") from None
     ffmpeg = core.tool("ffmpeg")
     with tempfile.TemporaryDirectory(prefix="cm_ai_") as wd:
-        log("Озвучка реплик, фоновые звуки и музыка…")
-        audio, cap = build_topic_audio(data, voice, wd, ffmpeg, log=log, stop_event=stop_event)
+        log("Озвучка реплик, фоновые звуки и ваша музыка…" if music else
+            "Озвучка реплик, фоновые звуки и музыка…")
+        audio, cap = build_topic_audio(data, voice, wd, ffmpeg, log=log, stop_event=stop_event,
+                                       music=music, music_volume=music_volume)
         core.check_stop_event(stop_event)
         save_script(base, data)
         progress(28)
@@ -1224,6 +1374,10 @@ def main():
     p.add_argument("--seconds", type=float, default=20, help="длительность ИИ-ролика по теме, секунд")
     p.add_argument("--voice", default=list(core.VOICES)[0], help="голос озвучки для --topic")
     p.add_argument("--fps", type=int, default=FPS_DEFAULT, help="частота кадров видео (8–60, по умолчанию 24)")
+    p.add_argument("--music", help="своя музыка для --topic (MP3, WAV, M4A, AAC, OGG, OPUS, FLAC, WMA…); "
+                                   "заменяет встроенную фоновую музыку")
+    p.add_argument("--music-volume", type=float, default=MUSIC_VOLUME_DEFAULT,
+                   help="громкость своей музыки 0–1 (по умолчанию 0.3); для --music")
     a = p.parse_args()
     fps = max(8, min(60, int(a.fps or FPS_DEFAULT)))
     if a.topic:
@@ -1237,7 +1391,8 @@ def main():
         res = make_topic(a.topic, a.seconds, voice,
                          movie_chat(prov, log=print), os.path.abspath(a.out),
                          script_base=a.script_out or (base + "_script"),
-                         render=not a.script_only, log=print, fps=fps)
+                         render=not a.script_only, log=print, fps=fps,
+                         music=a.music, music_volume=a.music_volume)
         print("Готово:", res["output"] or res["txt"])
         return
     if not a.source:

@@ -173,6 +173,26 @@ if ($LASTEXITCODE -ne 0) {
     Fail 'Environment checks failed.'
 }
 
+$musicCode = @'
+import inspect
+import sys
+sys.path.insert(0, r".")
+import make3d
+
+for fn in (make3d.make_topic, make3d.build_topic_audio):
+    params = inspect.signature(fn).parameters
+    assert "music" in params and "music_volume" in params, (fn.__name__, list(params))
+assert "with_music" in inspect.signature(make3d._mix_scene).parameters
+assert callable(make3d.check_music) and callable(make3d._mix_topic_music)
+assert "mp3" in make3d.MUSIC_FILTER and "flac" in make3d.MUSIC_FILTER
+assert 0.0 < make3d.MUSIC_VOLUME_DEFAULT <= 1.0
+print("AI movie music hooks OK: music/music_volume, check_music, mix")
+'@
+$musicCode | & $python -
+if ($LASTEXITCODE -ne 0) {
+    Fail 'AI movie music checks failed.'
+}
+
 if ($WithUi) {
     $env:QT_QPA_PLATFORM = 'offscreen'
     $uiCode = @'
@@ -198,6 +218,23 @@ for provider in ("API (Cloudflare)", "API (SambaNova)", "API (OxionAI)"):
 assert hasattr(window, "b_movies"), "gallery button missing"
 assert window.b_movies in window.btns, "gallery button not in busy list"
 window.close()
+
+# AI movie dialog: custom music field and volume
+ai_dlg = editor.AiMovieDialog(None)
+ai_dlg.prompt_edit.setPlainText("Test topic")
+assert ai_dlg.music_edit.text() == "", ai_dlg.music_edit.text()
+assert ai_dlg.music_vol.value() == 30, ai_dlg.music_vol.value()
+assert ai_dlg.music_vol_label.text() == "30%", ai_dlg.music_vol_label.text()
+ai_dlg.music_vol.setValue(45)
+app.processEvents()
+assert ai_dlg.music_vol_label.text() == "45%", ai_dlg.music_vol_label.text()
+ai_vals = ai_dlg.values()
+assert len(ai_vals) == 7, ai_vals
+assert ai_vals[5] == "" and abs(ai_vals[6] - 0.45) < 1e-6, ai_vals
+# script-only mode ignores music and does not validate it
+ai_dlg.music_edit.setText(os.path.join(tempfile.gettempdir(), "no_such_music_file.mp3"))
+ai_dlg._go(False)
+assert ai_dlg.result() == editor.QDialog.Accepted and ai_dlg._render is False
 
 tmp = tempfile.mkdtemp(prefix="clipmaker_gallery_")
 orig_dir = editor.AI_MOVIES_DIR
@@ -232,7 +269,7 @@ finally:
     editor.AiMoviesDialog._load_current = orig_load
     shutil.rmtree(tmp, ignore_errors=True)
 app.quit()
-print("ui smoke OK: %d providers, gallery OK" % len(names))
+print("ui smoke OK: %d providers, gallery OK, AI movie music OK" % len(names))
 '@
     $uiCode | & $python -
     if ($LASTEXITCODE -ne 0) {

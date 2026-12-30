@@ -973,12 +973,13 @@ class AiMovieDialog(QDialog):
     def __init__(self, parent=None, default_voice=None):
         super().__init__(parent)
         self.setWindowTitle("🎬 Создать ИИ-ролик 3D")
-        self.resize(620, 560)
+        self.resize(620, 660)
         self._render = False
         lay = QVBoxLayout(self)
         info = QLabel("Вставьте готовый промт или опишите тему. ИИ придумает связную историю: "
-                      "речь, действия и эмоции героев, звуки, фон и музыку, затем озвучит реплики, "
-                      "добавит звуковое сопровождение и соберёт 3D-мультфильм.\n"
+                      "речь, действия и эмоции героев, звуки, фон и музыку (или возьмите свой "
+                      "MP3/WAV вместо неё), затем озвучит реплики, добавит звуковое сопровождение "
+                      "и соберёт 3D-мультфильм.\n"
                       "Если Blender не установлен, при запуске ролика программа сама предложит "
                       "скачать и установить его.")
         info.setWordWrap(True)
@@ -1020,6 +1021,37 @@ class AiMovieDialog(QDialog):
         row2.addWidget(self._fps)
         row2.addStretch(1)
         lay.addLayout(row2)
+        lay.addWidget(QLabel("Своя музыка (необязательно):"))
+        music_row = QHBoxLayout()
+        self.music_edit = QLineEdit()
+        self.music_edit.setPlaceholderText("MP3, WAV, M4A, AAC, OGG, OPUS, FLAC…")
+        self.music_edit.setToolTip("Своя музыкальная дорожка вместо встроенной фоновой музыки ИИ.\n"
+                                   "Файл зацикливается до конца ролика, плавно входит и затихает.\n"
+                                   "В режиме «Только сценарий» музыка не используется.")
+        self.music_edit.setClearButtonEnabled(True)
+        music_row.addWidget(self.music_edit, 1)
+        b_music = QPushButton("Выбрать…")
+        b_music.setToolTip("Выбрать аудиофайл с компьютера (MP3, WAV, M4A, AAC, OGG, OPUS, FLAC, WMA…)")
+        b_music.clicked.connect(self.pick_music)
+        music_row.addWidget(b_music)
+        b_music_clear = QPushButton("Очистить")
+        b_music_clear.setToolTip("Убрать свою музыку — ИИ снова добавит свою фоновую")
+        b_music_clear.clicked.connect(self.music_edit.clear)
+        music_row.addWidget(b_music_clear)
+        lay.addLayout(music_row)
+        vol_row = QHBoxLayout()
+        vol_row.addWidget(QLabel("Громкость музыки:"))
+        self.music_vol = QSlider(Qt.Horizontal)
+        self.music_vol.setRange(0, 100)
+        self.music_vol.setValue(30)
+        self.music_vol.setToolTip("Громкость своей музыки относительно речи и звуков (по умолчанию 30%)")
+        vol_row.addWidget(self.music_vol, 1)
+        self.music_vol_label = QLabel("30%")
+        self.music_vol_label.setMinimumWidth(42)
+        self.music_vol_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.music_vol.valueChanged.connect(lambda v: self.music_vol_label.setText(f"{v}%"))
+        vol_row.addWidget(self.music_vol_label)
+        lay.addLayout(vol_row)
         blender = make3d.find_blender(optional=True)
         if blender:
             bl_text = f"Blender найден: {os.path.dirname(blender)}"
@@ -1032,9 +1064,10 @@ class AiMovieDialog(QDialog):
         bl.setWordWrap(True)
         bl.setStyleSheet(bl_style + " border-radius:6px; padding:7px;")
         lay.addWidget(bl)
-        hint = QLabel("«Только сценарий» — быстро и без Blender: сохранит .txt и .json. "
+        hint = QLabel("«Только сценарий» — быстро и без Blender: сохранит .txt и .json (музыка не используется). "
                       "«Создать ролик» — озвучка, звук, 3D-рендер и готовый MP4 в папке "
-                      "ClipMaker\\ai_movies. Готовый ролик откроется в финальном просмотрщике; "
+                      "ClipMaker\\ai_movies. Своя музыка заменяет встроенную фоновую: файл зацикливается "
+                      "до конца ролика и плавно затихает. Готовый ролик откроется в финальном просмотрщике; "
                       "все недавние ролики доступны через «🎞 Готовые ИИ-ролики».")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#9fb0c4; font-size:11px;")
@@ -1045,7 +1078,7 @@ class AiMovieDialog(QDialog):
         b_script.clicked.connect(lambda: self._go(False))
         b_create = QPushButton("🎬 Создать ролик")
         b_create.setToolTip("ИИ придумает сценарий, озвучит реплики, сделает звуки/музыку\n"
-                            "и отрендерит 3D-видео в Blender")
+                            "(или возьмёт выбранную вами) и отрендерит 3D-видео в Blender")
         b_create.clicked.connect(lambda: self._go(True))
         b_cancel = QPushButton("Отмена")
         b_cancel.clicked.connect(self.reject)
@@ -1055,18 +1088,36 @@ class AiMovieDialog(QDialog):
         btns.addWidget(b_create)
         lay.addLayout(btns)
 
+    def pick_music(self):
+        cur = self.music_edit.text().strip().strip('"').strip("'")
+        start = os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else ""
+        p, _ = QFileDialog.getOpenFileName(self, "Музыка для ИИ-ролика", start, make3d.MUSIC_FILTER)
+        if p:
+            self.music_edit.setText(os.path.normpath(p))
+
     def _go(self, render):
         if not self.prompt_edit.toPlainText().strip():
             QMessageBox.information(self, "Нужен промт или тема",
                                     "Вставьте промт или напишите тему ролика — без этого ИИ не поймёт, что придумывать.")
             self.prompt_edit.setFocus()
             return
+        music = self.music_edit.text().strip().strip('"').strip("'")
+        if render and music:
+            # проверяем файл сразу, до запуска ИИ и рендера — ошибку видно в окне
+            try:
+                make3d.check_music(music)
+            except Exception as e:
+                QMessageBox.warning(self, "Не получилось с музыкой", str(e))
+                self.music_edit.setFocus()
+                return
         self._render = bool(render)
         self.accept()
 
     def values(self):
+        music = self.music_edit.text().strip().strip('"').strip("'")
         return (self.prompt_edit.toPlainText().strip(), self._seconds.value(),
-                self._vname.currentText(), self._render, int(self._fps.currentData() or 24))
+                self._vname.currentText(), self._render, int(self._fps.currentData() or 24),
+                music, round(self.music_vol.value() / 100.0, 3))
 
 
 class LogDialog(QDialog):
@@ -2703,7 +2754,7 @@ class Main(QMainWindow):
         dlg = AiMovieDialog(self, self.vname.currentText())
         if dlg.exec() != QDialog.Accepted:
             return
-        prompt, seconds, voice_label, do_render, fps = dlg.values()
+        prompt, seconds, voice_label, do_render, fps, music_path, music_volume = dlg.values()
         if not prompt:
             return
         need_install = False
@@ -2751,6 +2802,8 @@ class Main(QMainWindow):
         else:
             self.status.setText(f"ИИ-ролик: придумываю сценарий по промту ({mode})…")
         self.add_log(f"ИИ-ролик по промту/теме ({mode}): «{prompt[:160]}»")
+        if do_render and music_path:
+            self.add_log(f"Своя музыка: {music_path} (громкость {int(round(music_volume * 100))}%)")
 
         def work():
             log, prog = self.bus.msg.emit, self.bus.prog.emit
@@ -2761,7 +2814,9 @@ class Main(QMainWindow):
                 log("Blender установлен — продолжаю ИИ-ролик.")
             return make3d.make_topic(prompt, seconds, voice, chat, out_path, render=do_render,
                                      log=log, progress=lambda p: prog(int(base + p * span)),
-                                     stop_event=self._stop, fps=fps)
+                                     stop_event=self._stop, fps=fps,
+                                     music=music_path if do_render else None,
+                                     music_volume=music_volume)
 
         self.bg(work, self.movie_done)
 

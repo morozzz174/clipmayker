@@ -546,3 +546,53 @@ scene3d.py/app.py`, `scripts\check.ps1` (9 провайдеров, код 0),
 - [x] **Документация и версия:** README, ROADMAP, `assets/README.md`,
   `assets/env/README.md`, `assets/heroes/README.md`, `VERSION` и
   `APP_VERSION` = 1.5.9.
+
+### 15. Своя музыка в ИИ-ролике — СДЕЛАНО (версия 1.5.10)
+
+- [x] **Окно «🎬 Создать ИИ-ролик 3D» (`editor.py`, `AiMovieDialog`):**
+  - строка «Своя музыка (необязательно)» (`music_edit`) с кнопками «Выбрать…»
+    (фильтр `make3d.MUSIC_FILTER`: MP3, WAV, M4A, AAC, OGG, OPUS, FLAC, WMA,
+    AIFF, MKA + «Все файлы») и «Очистить», плюс встроенная кнопка очистки поля;
+    путь можно вставить вручную, кавычки и пробелы по краям обрезаются;
+  - ползунок «Громкость музыки» (`music_vol`, 0–100, по умолчанию 30%) с
+    подписью текущего значения (`music_vol_label`), как `mvol` обычного
+    редактора; `values()` теперь возвращает
+    `(prompt, seconds, voice_label, render, fps, music_path, music_volume)`;
+  - `_go(render=True)` проверяет музыку через `make3d.check_music()` до закрытия
+    окна и показывает русскую ошибку в `QMessageBox.warning`; в режиме
+    «Только сценарий» (`render=False`) музыка не проверяется и не используется;
+  - `Main.ai_movie()` передаёт `music` и `music_volume` в `make3d.make_topic()`
+    (только при рендере) и пишет выбранный трек в журнал действий; подсказки
+    окна обновлены.
+- [x] **Аудио-пайплайн (`make3d.py`):**
+  - `check_music(music, ffmpeg=None)` / `normalize_music()`: ранняя проверка до
+    ИИ и рендера — файл существует, не пуст, ffmpeg декодирует аудиопоток
+    (`-map 0:a:0 -t 1 -f null -`); понятные ошибки на русском (не найден, пуст,
+    не аудио/формат не поддерживается, нет ffmpeg);
+  - `_mix_scene(..., with_music=True)`: при своей музыке встроенный
+    синтезированный пэд отключается (`with_music=False`), а ambient-шум, речь и
+    sfx остаются;
+  - `_mix_topic_music()`: ffmpeg `-stream_loop -1 -i <музыка>` + `atrim=0:<длит.>`
+    + `volume` + `afade` in/out (вход до 0.8 с, затухание до 1.5 с) +
+    `amix=inputs=2:duration=first:normalize=0:dropout_transition=0` +
+    `alimiter=limit=0.95:level=false:latency=true`; результат — mono WAV
+    44100 Гц (`movie_audio_music.wav`), его же получает `render_topic()` для
+    финального mux;
+  - `build_topic_audio(..., music=None, music_volume=0.3)` и
+    `make_topic(..., fps=FPS_DEFAULT, music=None, music_volume=0.3)`: музыка
+    проверяется до `topic_plan()`; при рендере в сценарий (`*_script.json` и
+    `*_script.txt`) пишется блок «Своя музыка: путь (громкость N%)»; в
+    `render=False` аргумент `music` игнорируется;
+  - CLI `make3d.py`: `--music <файл>` и `--music-volume <0..1>` (по умолчанию
+    0.3) для `--topic`.
+- [x] **Проверки:** `py_compile`; `scripts/check.ps1` — добавлена проверка
+  сигнатур/хуков музыки (`make_topic`, `build_topic_audio`, `_mix_scene`,
+  `check_music`, `MUSIC_FILTER`), а в `-WithUi` — полей и `values()` окна
+  ИИ-ролика; автотест форматов (MP3, FLAC, M4A, AAC, OGG, OPUS, WMA, AIFF,
+  WAV с кириллицей/кавычками, видео с аудиодорожкой), ошибок (нет файла, пустой,
+  мусор), зацикливания/обрезки/громкости/фейдов/лимитера, `build_topic_audio`
+  с подменённой озвучкой; сквозной ИИ-ролик 2 сцены с реальной озвучкой,
+  Blender-рендером и своей MP3-музыкой (проверены итоговый MP4 и наличие
+  трека в звуке).
+- [x] **Документация и версия:** README (раздел про ИИ-ролик и CLI),
+  ROADMAP, `VERSION` и `APP_VERSION` = 1.5.10.
