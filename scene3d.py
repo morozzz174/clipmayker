@@ -1,9 +1,14 @@
 # Запуск только внутри Blender: blender -b --factory-startup -P scene3d.py -- scenario.json папка
-import bpy, glob, json, math, os, sys
+import bpy, json, math, os, sys
 from mathutils import Matrix, Vector
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import heroes
+try:
+    import environments
+except Exception as _env_exc:   # без environments.py останутся простые процедурные заглушки
+    environments = None
+    print("ENV_WARN import failed:", repr(_env_exc), flush=True)
 
 job, out = sys.argv[sys.argv.index("--") + 1:][:2]
 data = json.load(open(job, encoding="utf-8"))
@@ -12,14 +17,11 @@ try:
 except (TypeError, ValueError):
     FPS = 24
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
-FILES = {os.path.splitext(os.path.basename(p))[0]: p
-         for ext in ("gltf", "glb") for p in glob.glob(os.path.join(ASSETS, "**", "*." + ext), recursive=True)}
 HEROES = heroes.build_registry(ASSETS, warn=lambda m: print("HEROES_WARN", m, flush=True))
-for _hname, _hero in HEROES.items():
-    FILES[_hname] = _hero["path"]
+FILES = {name: h["path"] for name, h in HEROES.items()}
 ANIM = heroes.SEMANTIC_ACTIONS
 ONCE = ("jump", "fall", "punch", "pickup", "throw", "scared")  # играются один раз в середине сцены
-# --- реестр героев: assets/hero.glb, assets/heroes/ (git) и assets/extra/ (локально) ---
+# --- реестр героев: assets/hero.glb, assets/heroes/ и assets/extra/ (все в git) ---
 # пол, масштаб, поворот и маппинг клипов задаются в heroes.json; имена анимаций
 # автоматически сводятся к каноническим ANIM (см. heroes.py).
 FEMALE_BASE = tuple(n for n, h in HEROES.items() if h["gender"] == "female")
@@ -140,93 +142,10 @@ def ball(loc, radius, rgb, scale=(1, 1, 1), name="part"):
     return o
 
 
-def fallback_props(name):
-    """Простые 3D-предметы, если папки assets с GLTF-моделями нет."""
-    new = []
-
-    def add(o):
-        new.append(o)
-        return o
-
-    if name.startswith("building_"):
-        cols = [(.66, .31, .24), (.28, .4, .52), (.72, .6, .41), (.42, .45, .4), (.5, .33, .48)]
-        idx = ord(name[-1]) - ord("A") if name[-1:].isalpha() else 0
-        col = cols[idx % len(cols)]
-        add(cube((0, 0, 2.0), (1.65, 1.5, 4.0), col))
-        add(cube((0, 0, 4.08), (1.82, 1.68, .18), (.17, .15, .13)))
-        for row in range(3):
-            for colx in (-.48, .48):
-                win = (.98, .85, .48) if (row + idx + int(colx > 0)) % 3 else (.25, .38, .5)
-                add(cube((colx, -.77, .85 + row * 1.05), (.38, .04, .5), win))
-        add(cube((0, -.8, .48), (.5, .05, .95), (.22, .13, .08)))
-    elif name == "car_taxi":
-        add(cube((0, 0, .38), (1.3, .62, .38), (.92, .66, .08)))
-        add(cube((-.05, 0, .65), (.68, .55, .3), (.25, .34, .4)))
-        add(cube((0, 0, .59), (1.2, .64, .06), (.1, .1, .1)))
-        for x in (-.42, .42):
-            for y in (-.32, .32):
-                add(cyl((x, y, .15), .15, .1, (.05, .05, .05), rot=(math.pi / 2, 0, 0)))
-    elif name == "streetlight":
-        add(cyl((0, 0, .9), .045, 1.8, (.16, .17, .19)))
-        add(cube((0, -.12, 1.78), (.07, .34, .06), (.16, .17, .19)))
-        add(ball((0, -.28, 1.72), .085, (1.0, .9, .6)))
-    elif name == "firehydrant":
-        add(cyl((0, 0, .18), .1, .36, (.72, .1, .08)))
-        add(ball((0, 0, .38), .1, (.8, .12, .09)))
-        for x in (-.14, .14):
-            add(cyl((x, 0, .23), .045, .12, (.64, .09, .07), rot=(0, math.pi / 2, 0)))
-    elif name == "bush":
-        for x, y, z, r, c in ((0, 0, .2, .2, (.1, .38, .1)), (-.14, .04, .14, .15, (.14, .45, .12)),
-                              (.14, -.02, .15, .16, (.08, .33, .09)), (.02, .1, .3, .13, (.16, .48, .14))):
-            add(ball((x, y, z), r, c))
-    elif name == "bench":
-        add(cube((0, 0, .28), (.56, .2, .05), (.46, .27, .12)))
-        add(cube((0, .1, .52), (.56, .05, .34), (.46, .27, .12)))
-        for x in (-.22, .22):
-            add(cube((x, 0, .14), (.045, .17, .28), (.16, .17, .19)))
-    elif name == "couch_pillows":
-        add(cube((0, 0, .28), (1.35, .62, .48), (.22, .36, .46)))
-        add(cube((0, .27, .62), (1.35, .18, .5), (.2, .32, .42)))
-        for x in (-.55, 0, .55):
-            add(cube((x, -.02, .68), (.33, .14, .28), (.82, .54, .28)))
-    elif name == "table_medium_long":
-        add(cube((0, 0, .43), (1.5, .7, .07), (.4, .25, .13)))
-        for x in (-.62, .62):
-            for y in (-.25, .25):
-                add(cube((x, y, .21), (.07, .07, .42), (.28, .17, .09)))
-    elif name == "cabinet_medium_decorated":
-        add(cube((0, 0, .6), (.9, .36, 1.2), (.34, .26, .18)))
-        for x in (-.22, .22):
-            add(cube((x, -.19, .7), (.38, .025, .82), (.42, .32, .22)))
-    elif name == "shelf_B_large_decorated":
-        add(cube((0, 0, .45), (1.1, .32, 1.05), (.36, .25, .16)))
-        for z in (.35, .75):
-            add(cube((0, -.17, z), (1.0, .02, .05), (.5, .37, .22)))
-    elif name == "pictureframe_large_A":
-        add(cube((0, 0, 0), (1.0, .05, .68), (.18, .13, .09)))
-        add(cube((0, -.035, 0), (.86, .025, .54), (.55, .68, .74)))
-    elif name == "cactus_medium_A":
-        add(cyl((0, 0, .1), .1, .2, (.55, .24, .13)))
-        add(cyl((0, 0, .3), .065, .42, (.12, .45, .18)))
-        add(cyl((-.08, 0, .34), .04, .24, (.12, .45, .18), rot=(0, .9, 0)))
-    elif name.startswith("box_"):
-        c = (.46, .33, .19) if name.endswith("A") else (.5, .42, .27)
-        add(cube((0, 0, .085), (.4, .4, .17), c))
-    elif name == "dumpster":
-        add(cube((0, 0, .4), (1.1, .58, .65), (.1, .35, .24)))
-        add(cube((0, -.01, .76), (1.15, .62, .08), (.08, .13, .11)))
-    else:
-        add(cube((0, 0, .3), (.5, .5, .6), (.4, .4, .45)))
-    return new
-
-
 def load(name, loc=(0, 0, 0), scale=1.0, turn=0.0):
     before = set(bpy.data.objects)
-    if name in FILES:
-        bpy.ops.import_scene.gltf(filepath=FILES[name])
-        new = [o for o in bpy.data.objects if o not in before]
-    else:
-        new = fallback_props(name)
+    bpy.ops.import_scene.gltf(filepath=FILES[name])
+    new = [o for o in bpy.data.objects if o not in before]
     root = bpy.data.objects.new(name + "_root", None)
     bpy.context.collection.objects.link(root)
     for o in new:
@@ -244,7 +163,8 @@ def plane(loc, size, rgb, upright=False, yaw=0.0):
     o.data.materials.append(mat(rgb, rough=.9))
 
 
-def location(name):
+def fallback_location(name):
+    """Простая заглушка локации, если environments.py недоступен или сборка упала."""
     outside = name in ("park", "street", "beach", "forest", "spaceport")
     plane((0, 8, 0), (40, 40), {"park": (.16, .42, .08), "street": (.09, .09, .11),
                                 "beach": (.74, .66, .43), "forest": (.11, .26, .09),
@@ -256,60 +176,14 @@ def location(name):
         plane((-7, 5, 5), (18, 10), wall, True, math.pi / 2)
         plane((7, 5, 5), (18, 10), wall, True, math.pi / 2)
         plane((2.6, 4.4, 1.6), (2.4, 3.2), (.09, .09, .11), True)   # дверь на задней стене
-    if name == "street":
-        for i, n in enumerate("ABCDE"):
-            load("building_" + n, ((i - 2) * 3.6, 9, 0), 1.8)
-        load("car_taxi", (-2.2, 4, 0), 3, math.pi / 2)
-        load("streetlight", (2.4, 2.5, 0), 3)
-        load("firehydrant", (1.8, 1.2, 0), 3)
-    elif name == "beach":
-        for x, y in ((-3.4, 4.5), (-1.2, 6.0), (2.1, 5.1), (3.4, 7.0)):
-            load("bush", (x, y, 0), 7.5)
-        load("bench", (-1.8, 2.8, 0), 3.2, .3)
-        load("streetlight", (2.9, 3.6, 0), 3.7)
-        load("car_taxi", (0.2, 8.4, 0), 2.3, 0)
-    elif name == "forest":
-        for x, y in ((-4.0, 3.2), (-2.4, 6.3), (-.8, 8.8), (1.2, 10.4), (3.1, 6.9), (4.3, 11.5)):
-            load("bush", (x, y, 0), 9)
-        for x in (-2.8, .2, 2.5):
-            load("streetlight", (x, 12.2, 0), 2.2)
-    elif name == "spaceport":
-        for x in (-3.6, -1.2, 1.2, 3.6):
-            load("box_A", (x, 3.4, 0), 4.2)
-            load("box_B", (x, 4.3, .75), 4.0)
-        load("dumpster", (0, 8.2, 0), 3.1)
-        load("streetlight", (-3.3, 2.4, 0), 4.4)
-        load("streetlight", (3.3, 2.4, 0), 4.4)
-    elif name == "park":
-        for x, y in ((-2.6, 3), (2.8, 5), (-4, 9), (1, 10), (4.5, 11), (-1.5, 13)):
-            load("bush", (x, y, 0), 9)
-        load("bench", (1.8, 2.4, 0), 3.5)
-        load("streetlight", (-2.8, 6, 0), 4)
-    elif name in ("room", "office", "lab"):
-        load("couch_pillows" if name == "room" else "table_medium_long", (0, 3, 0), 1.2)
-        load("cabinet_medium_decorated", (-2.6, 3.6, 0), 1.2)
-        load("shelf_B_large_decorated", (2.2, 4.2, 2.6), 1.2)
-        load("pictureframe_large_A", (-.6, 4.4, 3.2), 1.3)
-        load("cactus_medium_A", (2.7, 2.6, 0), 1.3)
-        if name == "lab":
-            for x in (-1.4, 0, 1.4):
-                load("box_B", (x, 2.4, .78), 2.6)
-            load("streetlight", (0, 1.8, 0), 2.0)
-    else:  # склад и цех
-        for x in (-2.8, -1.2, 1.2, 2.8):
-            for i in range(2 if abs(x) < 2 else 3):
-                load("box_A" if i % 2 else "box_B", (x, 3.2, i * .75), 4)
-        load("dumpster", (0, 4, 0), 2.5)
+    return outside
 
 
 def make_figure(name):
     """Процедурный герой, если GLTF-модели персонажа нет."""
     root = bpy.data.objects.new(name + "_root", None)
     bpy.context.collection.objects.link(root)
-    if name == "Rogue":
-        cloth, accent, hair, skin = (.06, .3, .32), (.12, .58, .52), (.13, .08, .06), (.78, .55, .4)
-    else:
-        cloth, accent, hair, skin = (.4, .2, .08), (.65, .38, .12), (.62, .42, .14), (.72, .5, .36)
+    cloth, accent, hair, skin = (.4, .2, .08), (.65, .38, .12), (.62, .42, .14), (.72, .5, .36)
     parts = {
         "torso": cube((0, 0, 1.03), (.42, .25, .52), cloth, name="torso"),
         "head": ball((0, -.01, 1.46), .16, skin, scale=(.96, .95, 1.06), name="head"),
@@ -337,15 +211,6 @@ def character(name, scale=1.0, n=0, i=0):
         return make_figure(name) + (None,)
     before = set(bpy.data.actions)
     root, objs = load(name, scale=scale)
-    weapons = ("Crossbow", "Knife", "Throwable", "Axe", "Shield", "Mug", "Wand",
-               "Staff", "Spellbook", "Icosphere")
-    for o in objs:
-        if any(h in o.name for h in weapons):
-            o.hide_render = True                     # оружие не показываем никогда
-        elif "Cape" in o.name:
-            o.hide_render = (n + i) % 2 == 1         # плащ — через сцену
-        elif "Hat" in o.name:
-            o.hide_render = (n + i) % 3 != 0         # шляпа — реже плаща
     rig = next(o for o in objs if o.type == "ARMATURE")
     rig.animation_data_create()
     for tr in list(rig.animation_data.nla_tracks):
@@ -601,10 +466,12 @@ def title3d(text):
     curve.bevel_depth = 0.012
     curve.align_x = "CENTER"
     curve.align_y = "CENTER"
-    try:
-        curve.font = bpy.data.fonts.load(r"C:\Windows\Fonts\arialbd.ttf")
-    except Exception:
-        pass                                # нет Arial — останется шрифт Blender
+    fp = environments.font_path() if environments is not None else None
+    if fp:
+        try:
+            curve.font = bpy.data.fonts.load(fp)
+        except Exception:
+            pass                            # нет жирного шрифта — останется шрифт Blender
     obj = bpy.data.objects.new("title", curve)
     bpy.context.collection.objects.link(obj)
     obj.rotation_euler = (math.radians(78), 0, 0)   # чуть откинут назад, лицом к камере
@@ -884,17 +751,22 @@ for n, sc in enumerate(data["scenes"]):
         h = default_h
     h = max(240, min(1920, h))
     s.render.resolution_x, s.render.resolution_y = (h * 9 // 16) // 2 * 2, h
-    s.world = bpy.data.worlds.new("w")
-    s.world.use_nodes = True
-    bg = s.world.node_tree.nodes["Background"]
-    outside = location(sc["location"])
-    # на улице — голубое небо, в помещении — тёмный фон, чтобы стены читались как интерьер
-    bg.inputs[0].default_value = {"beach": (.55, .74, .9, 1), "forest": (.2, .32, .22, 1),
-                                  "spaceport": (.06, .07, .09, 1)}.get(
-                                      sc["location"], (.32, .6, .9, 1) if outside else (.1, .11, .13, 1))
-    bg.inputs[1].default_value = .65 if sc["location"] == "spaceport" else (.8 if outside else .5)
-    sun((math.radians(50), 0, math.radians(30)), 2.6, (1, .93, .82))
-    sun((math.radians(70), 0, math.radians(-60)), .8, (.7, .8, 1))
+    # локация: процедурная сцена + Poly Haven (environments.py) со своим миром и светом
+    env_ok = bool(environments is not None and environments.build(sc["location"], ASSETS))
+    if env_ok:
+        outside = sc["location"] in environments.OUTSIDE
+    else:
+        outside = fallback_location(sc["location"])
+        # запасной вариант без environments.py: простое небо и два солнца
+        s.world = bpy.data.worlds.new("w")
+        s.world.use_nodes = True
+        bg = s.world.node_tree.nodes["Background"]
+        bg.inputs[0].default_value = {"beach": (.55, .74, .9, 1), "forest": (.2, .32, .22, 1),
+                                      "spaceport": (.06, .07, .09, 1)}.get(
+                                          sc["location"], (.32, .6, .9, 1) if outside else (.1, .11, .13, 1))
+        bg.inputs[1].default_value = .65 if sc["location"] == "spaceport" else (.8 if outside else .5)
+        sun((math.radians(50), 0, math.radians(30)), 2.6, (1, .93, .82))
+        sun((math.radians(70), 0, math.radians(-60)), .8, (.7, .8, 1))
     models = cast_models(sc, n)
     if DIALOG:  # одни и те же герои во всех сценах
         models = [DIALOG_FEMALE if GENDERS[i] == "female" else DIALOG_MALE for i in (0, 1)]
@@ -911,20 +783,12 @@ for n, sc in enumerate(data["scenes"]):
         make_brows(rig, objs, c.get("emotion"))       # мимика по эмоции сцены
         vroid_mood(objs, c.get("emotion"))            # мимика hero (shape keys VRoid)
         if DIALOG:
-            for o in objs or []:
-                if "Cape" in o.name or "Hat" in o.name:
-                    o.hide_render = True
             if GENDERS[i] == "male":  # другой цвет одежды
                 tint(objs, (.45, .5, 1.0))
         elif models[i] not in HEROES:                 # модели реестра (hero/extra) не перекрашиваем
             tint(objs, TINTS[(n + i) % len(TINTS)])   # перекраска одежды
     # hero (VRoid ~1.57 м) сидит ниже стандартного кресла — опускаем сиденье её стула
     pen = table_set(tuple(.425 if m == "hero" else .47 for m in models)) if seated else None
-    if seated:  # старый большой стол за спинами не нужен
-        for o in list(bpy.data.objects):
-            if o.name.startswith("table_medium_long"):
-                for child in o.children_recursive:
-                    child.hide_render = True
     title = title3d(data.get("title")) if n == 0 else None
     t_scale = tuple(title.scale) if title else None   # масштаб после вписывания в кадр
     cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Реестр 3D-героев ClipMaker.
 
-Модели ищутся в assets/hero.glb, assets/heroes/ (в git) и assets/extra/ (локально).
+Модели ищутся в assets/hero.glb, assets/heroes/ и assets/extra/ (все в git).
 Имена анимаций читаются из GLB/GLTF и автоматически сводятся к каноническим
 SEMANTIC_ACTIONS. Пол, масштаб, поворот и ручной маппинг клипов задаются в
 heroes.json рядом с моделями.

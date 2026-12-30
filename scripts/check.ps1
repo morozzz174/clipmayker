@@ -37,6 +37,7 @@ $files = @(
     'vision.py',
     'batch.py',
     'heroes.py',
+    'environments.py',
     'scene3d.py'
 ) | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) }
 
@@ -123,6 +124,53 @@ print("hero registry OK: %d models" % len(registry))
 $heroCode | & $python -
 if ($LASTEXITCODE -ne 0) {
     Fail 'Hero registry checks failed.'
+}
+
+$envCode = @'
+import ast
+import glob
+import os
+
+with open("environments.py", encoding="utf-8") as f:
+    tree = ast.parse(f.read())
+funcs = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+consts = {}
+builders = None
+for node in tree.body:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        name = node.targets[0].id
+        if name == "BUILDERS" and isinstance(node.value, ast.Dict):
+            builders = {}
+            for k, v in zip(node.value.keys, node.value.values):
+                assert isinstance(k, ast.Constant) and isinstance(v, ast.Name), name
+                builders[k.value] = v.id
+        else:
+            try:
+                consts[name] = ast.literal_eval(node.value)
+            except Exception:
+                pass
+locations = consts.get("LOCATIONS")
+outside = consts.get("OUTSIDE")
+expected = {"room", "office", "lab", "warehouse", "workshop",
+            "park", "street", "beach", "forest", "spaceport"}
+assert isinstance(locations, tuple) and set(locations) == expected, locations
+assert isinstance(outside, set) and outside < set(locations), outside
+assert {"build", "font_path"} <= funcs, funcs
+assert isinstance(builders, dict), builders
+assert set(builders) == set(locations), sorted(set(locations) ^ set(builders or {}))
+for loc, fn in builders.items():
+    assert fn in funcs, (loc, fn)
+base = os.path.join("assets", "env", "polyhaven")
+assert os.path.isfile(os.path.join(base, "hdri", "studio_small_08_1k.hdr")), "Poly Haven HDRI missing"
+models = glob.glob(os.path.join(base, "models", "*", "*.gltf"))
+assert len(models) >= 9, "Poly Haven models missing: %d" % len(models)
+diffuse = glob.glob(os.path.join(base, "textures", "*_Diffuse_1k.jpg"))
+assert len(diffuse) >= 4, "Poly Haven textures missing: %d" % len(diffuse)
+print("environments OK: %d locations, %d outside, %d Poly Haven models" % (len(locations), len(outside), len(models)))
+'@
+$envCode | & $python -
+if ($LASTEXITCODE -ne 0) {
+    Fail 'Environment checks failed.'
 }
 
 if ($WithUi) {

@@ -482,3 +482,67 @@ scene3d.py/app.py`, `scripts\check.ps1` (9 провайдеров, код 0),
     `%TEMP%\opencode\cm_registry_smoke`.
   - следующий шаг: полностью убрать KayKit-ассеты и заменить окружение
     (город/мебель) на три-js/Poly Haven/собственные сцены.
+
+### 14. Окружения environments.py без KayKit, Mixamo-герои в git — СДЕЛАНО (версия 1.5.9)
+
+- [x] **`environments.py` — процедурные 3D-локации + Poly Haven CC0:**
+  - 10 локаций (`LOCATIONS`: room, office, lab, warehouse, workshop, park,
+    street, beach, forest, spaceport; `OUTSIDE` — park/street/beach/forest/
+    spaceport), для каждой своя функция-строитель и словарь `BUILDERS`;
+    публичный API: `build(location, assets) -> bool`, `OUTSIDE`, `LOCATIONS`,
+    `font_path()`. `build()` сбрасывает кэш материалов, при исключении удаляет
+    созданные объекты, пишет `ENV_WARN` и возвращает `False`, при успехе —
+    `ENV_BUILT <локация> <объектов>`.
+  - **Интерьеры** (room, office, lab, workshop, warehouse): комната `_shell`
+    (пол с запасом 12 м к камере, три стены, потолок, плинтусы/карниз), окна,
+    мебель, техника и декор; `_world_hdri(..., camera_bg=...)` берёт свет и
+    отражения из HDRI `studio_small_08_1k.hdr`, а камере показывает тёмный фон
+    (Light Path → Is Camera Ray), чтобы верх кадра читался как потолок, а не
+    студийное небо.
+  - **Улицы и природа:** park (деревья, скамейки, фонари), street (дома с
+    окнами, неон, машины, зебра), beach (море с волнами, песок, пальмы,
+    зонты, лежаки, маяк на скале, парусник, острова), forest (тропа, 20+
+    деревьев, кусты, камни, костёр с искрами, грибы, светлячки), spaceport
+    (ракета с боковыми ускорителями и паром, ферма обслуживания, стартовая
+    площадка со светящейся разметкой, ангар, вышка, контейнеры, звёзды и
+    планета).
+  - **Poly Haven (`assets/env/polyhaven`, ~22 МБ, лицензия CC0):** 1 HDRI,
+    4 набора текстур 1K (Diffuse/Rough/nor_gl: asphalt_02, beige_wall_001,
+    herringbone_parquet, painted_plaster_wall) и 9 glTF-моделей 1K
+    (CoffeeTable_01, Shelf_01, sofa_02, modern_arm_chair_01,
+    modern_ceiling_lamp_01, hanging_picture_frame_01, potted_plant_01/02,
+    antique_ceramic_vase_01); список и лицензия — `assets/env/README.md`,
+    папка добавлена в git (`!/assets/env/` в `.gitignore`).
+  - **Заглушки и устойчивость:** нет текстуры → процедурный `_noise_mat`;
+    нет/битая glTF-модель → `(None, [])`; нет HDRI → градиентное небо;
+    предупреждения `ENV_WARN` печатаются один раз за процесс. UV-развёртка
+    коробок (`_cube_mesh`) 0..1 на грань, чтобы текстуры и шумы работали на
+    стенах и полу. `_area` снижает `specular_factor` (0.35/0.2), а `_tex`
+    ограничивает шероховатость снизу (0.45) — без шумных белых бликов на
+    глянцевом полу при 8 сэмплах EEVEE.
+- [x] **`scene3d.py` без KayKit:** импорт `environments` в try/except
+  (`ENV_WARN import failed`), `FILES` собирается только из реестра героев,
+  удалены `fallback_props()` и старый `location()`; при успешной сборке мира и
+  свет ставит `environments.py`, иначе — `fallback_location()` и старое небо с
+  двумя солнцами. Из `character()`/`make_figure()`/диалога убраны KayKit-ветки
+  (оружие, Cape/Hat, перекраска Rogue), заголовок `title3d()` берёт шрифт через
+  `environments.font_path()`.
+- [x] **KayKit полностью удалён:** `git rm -r assets/chars assets/city
+  assets/furniture` (10 + 83 + 107 отслеживаемых файлов), локальные папки
+  удалены целиком (вместе с вложенными `.git`, addons, FBX/OBJ-дублями);
+  KayKit-правила и комментарии вычищены из `.gitignore`.
+- [x] **Mixamo-герои в git (решение по ходу разработки):** `assets/extra/`
+  (`Soldier.glb` 2,1 МБ, `Xbot.glb` 2,9 МБ) теперь отслеживается вместе с
+  остальными персонажами, чтобы новые модели и правки не переносить вручную;
+  в `.gitignore` добавлено `!/assets/extra/`. Сырые исходники `mixamo/`
+  (~119 МБ) по-прежнему локальные. README, `assets/README.md`,
+  `assets/heroes/README.md`, комментарии `heroes.py`/`scene3d.py` обновлены.
+- [x] **Проверки:** `py_compile` (включая `environments.py`); `scripts/check.ps1`
+  — добавлен `environments.py` в `py_compile` и AST-проверка (без импорта bpy):
+  `LOCATIONS`/`OUTSIDE`/`BUILDERS` согласованы, `build`/`font_path` на месте,
+  ассеты Poly Haven в наличии; Blender solo-тест 10 локаций (480p EEVEE
+  8 сэмплов, exit 0, у всех `ENV_BUILT`, без `ENV_WARN`), диалог room/office
+  (2 героя) и соло Xbot street/beach; кадры — в `%TEMP%\opencode\envtest`.
+- [x] **Документация и версия:** README, ROADMAP, `assets/README.md`,
+  `assets/env/README.md`, `assets/heroes/README.md`, `VERSION` и
+  `APP_VERSION` = 1.5.9.
